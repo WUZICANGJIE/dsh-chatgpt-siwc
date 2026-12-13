@@ -1,9 +1,6 @@
-import { DiagnosticsStore } from './diagnostics/store.js'
-import type { DiagnosticsFilter } from './diagnostics/types.js'
-import type { CacheSettings, ContextWindowSetting, QuotaLinkSetting } from './api/types.js'
-import { QuotaService } from './quota/service.js'
+import type { ContextWindowSetting } from './api/types.js'
 import type { Context } from '@deepseek-ai/cordis'
-import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-app-boot'
@@ -13,18 +10,20 @@ import type {} from '@deepseek-ai/dsh-typert-registry'
 import { SiwcAuth } from './auth/index.js'
 import { Controller } from './api/controller.js'
 import { ConnectionStore } from './storage/state.js'
-import { TYPERT } from './remote.js'
+import { REMOTE_NAMESPACE, TYPERT } from './remote.js'
 import { confirmedResponses } from './provider/durability.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { chatgptSiwc: ChatGPTSiwc }
 }
 
-export default class ChatGPTSiwc extends TypertRemoteService {
+export default class ChatGPTSiwc {
+  // These direct methods need no invocation context. Keep the host Context off the
+  // receiver: a profile-local Typert 0.2 would otherwise access Cordis 4.2's removed ctx.root.
+  readonly typertRemote = bindTypertRemote(this, REMOTE_NAMESPACE)
   static inject = ['llm', 'credentials', 'typert', 'sessions', 'attachments', 'profileContext']
   private readonly controller: Controller
   constructor(ctx: Context) {
-    super(ctx, 'chatgptSiwc')
     const auth = new SiwcAuth()
     const store = new ConnectionStore(ctx.credentials, ctx.profileContext.dir, auth)
     this.controller = new Controller(store, id => ctx.sessions.get(SessionId(id))?.header,
@@ -35,23 +34,13 @@ export default class ChatGPTSiwc extends TypertRemoteService {
         hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath), ref), {
         sessionScope: ctx.profileContext.dir,
         confirmedResponses: (options, context, observe) => confirmedResponses(ctx.sessions, options, context, observe),
-      }, new QuotaService(store, ctx.profileContext.dir), new DiagnosticsStore(ctx.profileContext.dir))
+      })
+    ctx.provide(REMOTE_NAMESPACE, this)
     ctx.typert.register(TYPERT)
     ctx.llm.registerAdapter(['chatgpt-siwc'], this.controller.adapter)
     ctx.effect(() => () => this.controller.dispose())
   }
-  linkCodexQuota(setting: QuotaLinkSetting) { return this.controller.linkCodexQuota(setting) }
-  unlinkCodexQuota(accountId: string) { return this.controller.unlinkCodexQuota(accountId) }
-  refreshQuota() { return this.controller.refreshQuota() }
-  connectCodexQuota() { return this.controller.connectCodexQuota() }
-  cancelCodexQuota() { return this.controller.cancelCodexQuota() }
-  disconnectCodexQuota() { return this.controller.disconnectCodexQuota() }
-  addCodexQuota() { return this.controller.addCodexQuota() }
-  selectCodexQuota(id: string) { return this.controller.selectCodexQuota(id) }
-  removeCodexQuota(id: string) { return this.controller.removeCodexQuota(id) }
   setContextWindow(setting: ContextWindowSetting) { return this.controller.setContextWindow(setting) }
-  setCacheSettings(settings: CacheSettings) { return this.controller.setCacheSettings(settings) }
-  queryDiagnostics(filter: DiagnosticsFilter) { return this.controller.queryDiagnostics(filter) }
   status() { return this.controller.status() }
   addAccount() { return this.controller.addAccount() }
   switchAccount(accountId: string) { return this.controller.switchAccount(accountId) }
@@ -61,8 +50,5 @@ export default class ChatGPTSiwc extends TypertRemoteService {
   cancelSignIn() { return this.controller.cancelSignIn() }
   signOut() { return this.controller.signOut() }
   refreshModels() { return this.controller.refreshModels() }
-  probeModel(modelId: string) { return this.controller.probeModel(modelId) }
-  authorizeSession(sessionId: string) { return this.controller.authorizeSession(sessionId) }
-  revokeSession(sessionId: string) { return this.controller.revokeSession(sessionId) }
   setBackgroundAllowed(allowed: boolean) { return this.controller.setBackgroundAllowed(allowed) }
 }

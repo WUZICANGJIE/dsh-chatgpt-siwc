@@ -242,9 +242,9 @@ test('independent calls respect the background switch without affecting sessions
 });
 
 
-test('v1 credentials migrate atomically with their registration, preferences and usage', async () => {
+test('migrating old preferences retains registration but discards usage', async () => {
   const provider = new SerializedProvider();
-  const key = credentialKey('chatgpt-siwc', `profile-${createHash('sha256').update('/fixture/migration').digest('hex')}`);
+  const key = credentialKey('chatgpt-siwc-lite', `profile-${createHash('sha256').update('/fixture/migration').digest('hex')}`);
   const value = credential();
   await provider.modifyRecord(key, async () => ({kind: 'grant', payload: {
     schemaVersion: 1, revision: 7, credential: value,
@@ -258,81 +258,45 @@ test('v1 credentials migrate atomically with their registration, preferences and
   assert.equal(old.credential?.refreshToken, 'fixture-refresh');
   assert.equal(old.revision, 7);
   assert.equal((await store.accounts()).length, 1);
-  await store.update(state => { state.usage.requests++; });
+  await store.update(state => { state.allowBackground = true; });
   const persisted = await provider.readRecord(key);
   assert.ok(persisted?.kind === 'grant');
   assert.equal((persisted.payload as {schemaVersion: number}).schemaVersion, 3);
   const restarted = new ConnectionStore(provider, '/fixture/migration', auth());
   assert.deepEqual((await restarted.read()).authorizedSessions, ['session-existing']);
   assert.equal((await restarted.read()).allowBackground, true);
-  assert.equal((await restarted.read()).usage.requests, 6);
-  assert.equal((await restarted.read()).usage.cacheMeasuredInputTokens, undefined);
-  assert.equal((await restarted.read()).usage.cacheMeasuredTokens, undefined);
+  assert.equal('usage' in await restarted.read(), false);
+  assert.equal(JSON.stringify(persisted.payload).includes('"usage"'), false);
   assert.equal((await restarted.returningRegistration())?.issuedClientId, value.issuedClientId);
   await restarted.connect(value);
   assert.equal(await restarted.activeAccountId(), old.accountId);
   assert.equal((await restarted.accounts()).length, 1);
   assert.equal((await restarted.read()).allowBackground, true);
-  assert.equal((await restarted.read()).usage.requests, 6);
 });
 
-test('accounts preserve registrations, independent usage and settings across switching and reauthorization', async () => {
+test('accounts preserve registrations and settings across switching and reauthorization', async () => {
   const store = new ConnectionStore(new SerializedProvider(), '/fixture/accounts', auth());
   await store.connect(credential());
   const first = (await store.activeAccountId())!;
   const firstConnection = await store.connection();
   await store.update(state => { state.allowBackground = true; });
-  await store.recordUsage(first, {requests: 1, inputTokens: 13, outputTokens: 4, cachedTokens: 2});
   await store.connect(credential({subject: 'fixture-second', issuedClientId: 'oaiapp_second'}));
   const second = (await store.activeAccountId())!;
   assert.notEqual(first, second);
   assert.notEqual((await store.connection()).id, firstConnection.id);
-  assert.equal((await store.read()).usage.requests, 0);
   assert.equal((await store.read()).allowBackground, true);
-  await store.recordUsage(first, {requests: 1, inputTokens: 7, outputTokens: 2, cachedTokens: 1});
-  assert.equal((await store.read()).usage.requests, 0);
   await store.switchAccount(first);
   assert.equal((await store.read()).allowBackground, true);
-  assert.deepEqual((await store.read()).usage, {requests: 2, inputTokens: 20, outputTokens: 6, cachedTokens: 3});
   assert.equal((await store.connection()).accountId, first);
   await store.connect(credential({accessToken: 'fixture-relogin'}));
   assert.equal((await store.accounts()).length, 2);
   assert.equal((await store.activeAccountId()), first);
-  assert.equal((await store.read()).usage.requests, 2);
   assert.equal((await store.read()).allowBackground, true);
   await store.connect(credential({issuedClientId: 'oaiapp_other_workspace'}));
   assert.equal((await store.accounts()).length, 3);
   await assert.rejects(store.switchAccount('missing'), /账号不存在/);
   await assert.rejects(store.returningRegistration('missing'), /账号不存在/);
   assert.equal((await store.returningRegistration(second))?.subject, 'fixture-second');
-});
-
-test('cache hit totals count measured requests independently and persist per account', async () => {
-  const provider = new SerializedProvider();
-  const store = new ConnectionStore(provider, '/fixture/measured-cache', auth());
-  await store.connect(credential());
-  const first = (await store.activeAccountId())!;
-  await store.recordUsage(first, {requests: 1, inputTokens: 40, outputTokens: 3, cachedTokens: 10});
-  assert.equal((await store.read()).usage.cacheMeasuredInputTokens, undefined);
-  assert.equal((await store.read()).usage.cacheMeasuredTokens, undefined);
-  await store.recordUsage(first, {requests: 1, inputTokens: 100, outputTokens: 4, cachedTokens: 60,
-    cacheMeasuredInputTokens: 100, cacheMeasuredTokens: 60});
-  await store.recordUsage(first, {requests: 1, inputTokens: 200, outputTokens: 3, cachedTokens: 0});
-  await store.connect(credential({subject: 'fixture-second', issuedClientId: 'oaiapp_second'}));
-  const second = (await store.activeAccountId())!;
-  await store.recordUsage(second, {requests: 1, inputTokens: 20, outputTokens: 2, cachedTokens: 5,
-    cacheMeasuredInputTokens: 20, cacheMeasuredTokens: 5});
-  await store.recordUsage(first, {requests: 1, inputTokens: 50, outputTokens: 2, cachedTokens: 0,
-    cacheMeasuredInputTokens: 50, cacheMeasuredTokens: 0});
-  const restarted = new ConnectionStore(provider, '/fixture/measured-cache', auth());
-  assert.equal((await restarted.read()).usage.cacheMeasuredInputTokens, 20);
-  assert.equal((await restarted.read()).usage.cacheMeasuredTokens, 5);
-  await restarted.switchAccount(first);
-  assert.deepEqual((await restarted.read()).usage, {requests: 4, inputTokens: 390, outputTokens: 12, cachedTokens: 70,
-    cacheMeasuredInputTokens: 150, cacheMeasuredTokens: 60});
-  await restarted.connect(credential({accessToken: 'fixture-relogin'}));
-  assert.equal((await restarted.read()).usage.cacheMeasuredInputTokens, 150);
-  assert.equal((await restarted.read()).usage.cacheMeasuredTokens, 60);
 });
 
 test('exiting a selected account keeps its registration and activates another connected account', async () => {
@@ -421,7 +385,7 @@ test('a queued account switch preserves renewal in the original account transact
 test('v2 accounts enable independent calls once and preserve later opt-out across restart', async () => {
   const provider = new SerializedProvider();
   const path = '/fixture/default-independent';
-  const key = credentialKey('chatgpt-siwc', `profile-${createHash('sha256').update(path).digest('hex')}`);
+  const key = credentialKey('chatgpt-siwc-lite', `profile-${createHash('sha256').update(path).digest('hex')}`);
   const store = new ConnectionStore(provider, path, auth());
   await store.connect(credential());
   await provider.modifyRecord(key, async record => {
@@ -443,7 +407,7 @@ test('v2 accounts enable independent calls once and preserve later opt-out acros
 test('invalid grant, sign-out and removeAccount delete cleared fields instead of storing undefined', async () => {
   const provider = new SerializedProvider();
   const path = '/fixture/strict-json-clear';
-  const key = credentialKey('chatgpt-siwc', `profile-${createHash('sha256').update(path).digest('hex')}`);
+  const key = credentialKey('chatgpt-siwc-lite', `profile-${createHash('sha256').update(path).digest('hex')}`);
   const store = new ConnectionStore(provider, path, auth({
     async refresh() { throw new AuthError('invalid_grant', '登录授权已失效，请重新登录。'); },
   }));
@@ -463,7 +427,7 @@ test('invalid grant, sign-out and removeAccount delete cleared fields instead of
     earliestRefreshAt: undefined,
   }));
   const id = (await store.activeAccountId())!;
-  await store.setCacheSettings({ ttl: undefined, comparisonDiagnostics: true });
+  await store.setCacheSettings({ ttl: undefined, configurationUpdate: true });
   await store.recordCapability(id, 1, 'gpt-5', 'prompt_cache_options', 'supported', 2);
   await store.update(state => { state.legacyConnectionId = `${id}:legacy`; });
 
@@ -479,7 +443,7 @@ test('invalid grant, sign-out and removeAccount delete cleared fields instead of
   assert.equal(saved.credential, undefined);
   assert.equal(saved.legacyConnectionId, undefined);
   assert.equal(saved.capabilities, undefined);
-  assert.deepEqual(saved.cacheSettings, { comparisonDiagnostics: true });
+  assert.deepEqual(saved.cacheSettings, { configurationUpdate: true });
   assert.equal(saved.registration?.issuedClientId, 'oaiapp_fixture');
   await assert.rejects(store.connection(), { code: 'invalid_grant', message: '请先连接 ChatGPT。' });
 

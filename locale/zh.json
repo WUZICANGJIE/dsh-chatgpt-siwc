@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ChatGPT 连接器",
+    "description": "在 DSH 中使用 ChatGPT 订阅提供的模型。"
+  }
+}

@@ -113,6 +113,15 @@ function resolveToolSet(options: GenerateOptions, enhancements?: RequestEnhancem
   }
 }
 
+export function auxiliaryLimits(purpose?: string) {
+  switch (purpose) {
+    case 'session-title': return { maxTokens: 64, timeoutMs: 30_000 }
+    case 'compaction': return { maxTokens: 65_536, timeoutMs: 300_000 }
+    // DSH Timeline supplies the configured token limit and its own deadline signal.
+    case 'timeline-report': return { maxTokens: 32_768, timeoutMs: 600_000 }
+  }
+}
+
 export async function buildRequest(
   options: GenerateOptions,
   context: ReplayContext,
@@ -124,9 +133,11 @@ export async function buildRequest(
   if (options.temperature !== undefined && options.temperature !== 0) {
     throw new LlmError('ChatGPT SIWC 使用服务端采样设置，不支持自定义 temperature。', 'SIWC_UNSUPPORTED_PARAMETER')
   }
-  for (const key of ['maxTokens', 'stop'] as const) {
-    if (options[key] !== undefined) throw new LlmError(`ChatGPT SIWC 当前不支持 ${key}。`, 'SIWC_UNSUPPORTED_PARAMETER')
+  const limits = auxiliaryLimits(options.purpose)
+  if (options.maxTokens !== undefined && (!limits || !Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) {
+    throw new LlmError('ChatGPT SIWC 当前不支持 maxTokens。', 'SIWC_UNSUPPORTED_PARAMETER')
   }
+  if (options.stop !== undefined) throw new LlmError('ChatGPT SIWC 当前不支持 stop。', 'SIWC_UNSUPPORTED_PARAMETER')
   const { messages, tools, identities, useToolAdditions } = resolveToolSet(options, enhancements)
   const input: WireItem[] = []
   let totalBlocks = 0
@@ -234,14 +245,16 @@ export async function buildRequest(
     include: ['reasoning.encrypted_content'],
   }
   if (options.system) body.instructions = options.system
+  // These bounded auxiliary calls only consume text; reserve the limit for it.
+  const summary = limits ? {} : { summary: 'auto' }
   if (enhancements?.configurationUpdate && baselineEffort) {
-    body.reasoning = { effort: baselineEffort, summary: 'auto' }
+    body.reasoning = { effort: baselineEffort, ...summary }
     if (options.reasoningEffort && options.reasoningEffort !== activeEffort) {
       input.push({ type: 'configuration_update', reasoning: { effort: options.reasoningEffort } })
       activeEffort = options.reasoningEffort
     }
   } else if (options.reasoningEffort) {
-    body.reasoning = { effort: options.reasoningEffort, summary: 'auto' }
+    body.reasoning = { effort: options.reasoningEffort, ...summary }
   }
 
   const cacheOpts = enhancements?.cacheOptions

@@ -30,7 +30,7 @@ export class SiwcAuth {
       scope: SCOPES, resource: RESOURCE, state, nonce,
       code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     }).toString();
-    if (!options.registration) url.searchParams.set('agent_name_hint', 'DSH ChatGPT SIWC');
+    if (!options.registration) url.searchParams.set('agent_name_hint', 'DSH ChatGPT Connector');
     if (options.registration?.idToken) url.searchParams.set('id_token_hint', options.registration.idToken);
     if (options.registration?.displayEmail) url.searchParams.set('login_hint', options.registration.displayEmail);
     return { attemptId: randomUUID(), authorizationUrl: url.toString(), completion: listener.completion, cancel: listener.cancel };

@@ -4,8 +4,8 @@ import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const packageFiles = ['lib', 'cordis.patch.yml', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE']
-const requiredFiles = ['package.json', 'cordis.patch.yml', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE',
+const packageFiles = ['lib', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE']
+const requiredFiles = ['package.json', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE',
   'lib/index.js', 'lib/index.d.ts', 'lib/client.js', 'lib/remote.js', 'lib/remote.d.ts']
 const forbiddenPath = /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.credentials[^/]*|auth\.json|AGENTS\.md|chatgpt-siwc-[^/]*\.json|[^/]*\.(?:pem|key|tgz|log|map))$/i
 const privateDirectory = /(?:^|\/)(?:\.git|\.dsh|\.release|node_modules|chatgpt-siwc-codex-quota(?:-accounts)?)(?:\/|$)/i
@@ -31,8 +31,8 @@ export function privacyFindings(text) {
 }
 
 export function validateManifest(manifest, tag) {
-  if (manifest.name !== 'dsh-plugin-chatgpt-siwc' || manifest.private) {
-    throw new Error('Expected a public dsh-plugin-chatgpt-siwc package')
+  if (manifest.name !== '@wuzicangjie/dsh-chatgpt-siwc' || manifest.private) {
+    throw new Error('Expected a public @wuzicangjie/dsh-chatgpt-siwc package')
   }
   if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(manifest.version)) {
     throw new Error('Release version must be a stable X.Y.Z version')
@@ -59,7 +59,7 @@ export function validatePackagePaths(paths) {
   for (const path of paths) {
     const rootFile = requiredFiles.includes(path) && !path.startsWith('lib/')
     const compiledFile = /^lib\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.(?:js|d\.ts)$/.test(path)
-    if ((!rootFile && !compiledFile) || isForbiddenPath(path)) {
+    if ((!rootFile && !compiledFile) || isForbiddenPath(path) || /^lib\/(quota|diagnostics)\//.test(path)) {
       throw new Error('Package contains a file outside the release allowlist')
     }
   }
@@ -106,7 +106,8 @@ export function checkPackage(tag) {
   const npm = process.env.npm_execpath
   const command = npm ? process.execPath : 'npm'
   const args = [...(npm ? [npm] : []), 'pack', '--dry-run', '--json', '--ignore-scripts']
-  const packages = JSON.parse(capture(command, args))
+  const result = JSON.parse(capture(command, args))
+  const packages = Array.isArray(result) ? result : Object.values(result)
   if (packages.length !== 1) throw new Error('Expected exactly one release package')
   const paths = packages[0].files.map(file => file.path)
   validatePackagePaths(paths)

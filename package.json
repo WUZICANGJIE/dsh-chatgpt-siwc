@@ -1,16 +1,18 @@
 {
-  "name": "dsh-plugin-chatgpt-siwc",
-  "version": "0.9.11",
+  "name": "@wuzicangjie/dsh-chatgpt-siwc",
+  "version": "0.10.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WUZICANGJIE/dsh-chatgpt-siwc.git"
+  },
+  "homepage": "https://github.com/WUZICANGJIE/dsh-chatgpt-siwc#readme",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs",
-    "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
+    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
     "prepack": "npm run build && node scripts/check-package.mjs",
-    "check:release": "npm run build && node scripts/check-package.mjs",
-    "prepare:public": "npm run build && node scripts/prepare-public.mjs",
-    "publish:source": "npm run build && node scripts/prepare-public.mjs --push",
-    "release:source": "npm run typecheck && npm test && npm run build && node scripts/prepare-public.mjs --release"
+    "check:release": "npm run build && node scripts/check-package.mjs"
   },
   "publishConfig": {
     "access": "public",
@@ -33,8 +35,6 @@
     "@deepseek-ai/dsh-attachment": "0.2.1-rc.5",
     "@deepseek-ai/dsh-client-connection": "0.2.1-rc.5",
     "@deepseek-ai/dsh-client-store": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-client-ui-conversation": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-client-ui-model-selection": "0.2.1-rc.5",
     "@deepseek-ai/dsh-client-ui-plugin-manager": "0.2.1-rc.5",
     "@deepseek-ai/dsh-client-ui-primitives": "0.2.1-rc.5",
     "@deepseek-ai/dsh-client-ui-renderer": "0.2.1-rc.5",
@@ -55,7 +55,7 @@
     "typescript": "^5.9.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
+    "@deepseek-ai/cordis": "^4.0.5",
     "@deepseek-ai/dsh-app-boot": ">=0.2.1-rc.3",
     "@deepseek-ai/dsh-atomic-write": ">=0.2.1-rc.3",
     "@deepseek-ai/dsh-attachment": ">=0.2.1-rc.3",
@@ -67,8 +67,8 @@
     "@deepseek-ai/dsh-session": ">=0.2.1-rc.3",
     "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.3",
     "@deepseek-ai/dsh-typert-registry": ">=0.2.1-rc.3",
-    "@deepseek-ai/schemastery": "3.18.5",
-    "react": "18.3.1"
+    "@deepseek-ai/schemastery": "^3.18.5",
+    "react": "^18.3.1 || ^19.0.0"
   },
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -81,11 +81,16 @@
     "./remote": {
       "types": "./lib/remote.d.ts",
       "default": "./lib/remote.js"
-    }
+    },
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib",
     "cordis.patch.yml",
+    "icon.svg",
+    "locale/en.json",
+    "locale/zh.json",
     "README.md",
     "PRIVACY.md",
     "RELEASING.md",
@@ -102,22 +107,14 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-model-selection"
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
       ]
     }
   },
   "overrides": {
     "zod": "$zod"
   },
-  "description": "ChatGPT plan connection for DeepSeek Harness through official Sign in with ChatGPT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Fanch-hui/dsh-plugin-chatgpt-siwc.git"
-  },
-  "homepage": "https://github.com/Fanch-hui/dsh-plugin-chatgpt-siwc#readme",
-  "bugs": {
-    "url": "https://github.com/Fanch-hui/dsh-plugin-chatgpt-siwc/issues"
-  },
+  "description": "Use models from your ChatGPT subscription in DSH.",
   "license": "MIT"
 }

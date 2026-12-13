@@ -3,13 +3,25 @@ import assert from 'node:assert/strict'
 import { inspectFiles, privacyFindings, validateManifest, validatePackagePaths } from '../scripts/check-package.mjs'
 
 const manifest = {
-  name: 'dsh-plugin-chatgpt-siwc', version: '1.2.3',
-  files: ['lib', 'cordis.patch.yml', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE'],
+  name: '@wuzicangjie/dsh-chatgpt-siwc', version: '1.2.3',
+  files: ['lib', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE'],
   publishConfig: { registry: 'https://registry.npmjs.org/', access: 'public', tag: 'latest' },
   scripts: { prepack: 'npm run build' },
 }
-const runtimeFiles = ['package.json', 'cordis.patch.yml', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE',
+const runtimeFiles = ['package.json', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'README.md', 'PRIVACY.md', 'RELEASING.md', 'LICENSE',
   'lib/index.js', 'lib/index.d.ts', 'lib/client.js', 'lib/remote.js', 'lib/remote.d.ts']
+
+test('DSH shows localized plugin names instead of the npm identifier', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.name, '@wuzicangjie/dsh-chatgpt-siwc')
+  for (const [locale, title] of Object.entries({ en: 'ChatGPT Connector', zh: 'ChatGPT 连接器' })) {
+    const url = import.meta.resolve(`${pkg.name}/locale/${locale}.json`)
+    const { meta } = JSON.parse(await readFile(new URL(url), 'utf8'))
+    assert.equal(meta?.title, title)
+    assert.ok(meta.description.trim())
+  }
+})
 
 test('stable releases require exact version tags and the public npm channel', () => {
   assert.doesNotThrow(() => validateManifest(manifest, 'v1.2.3'))
@@ -35,11 +47,13 @@ test('installed packages must not require build hooks or bundle dependency trees
 test('package allowlist accepts runtime outputs and rejects private files and source maps', () => {
   assert.doesNotThrow(() => validatePackagePaths([...runtimeFiles, 'lib/auth/protocol.js']))
   for (const path of ['.env', '.npmrc', 'auth.json', 'AGENTS.md', 'src/index.ts', 'tests/auth.test.ts',
-    'lib/auth.json', 'lib/private.key', 'lib/index.js.map', 'lib/.env', 'lib/../private.js',
+    'lib/quota/rpc.js', 'lib/diagnostics/store.js', 'lib/auth.json', 'lib/private.key', 'lib/index.js.map', 'lib/.env', 'lib/../private.js',
     'lib/node_modules/token.json', 'lib/a backup.js']) {
     assert.throws(() => validatePackagePaths([...runtimeFiles, path]), /allowlist/)
   }
-  assert.throws(() => validatePackagePaths(runtimeFiles.filter(path => path !== 'lib/client.js')), /missing/)
+  for (const required of ['lib/client.js', 'icon.svg']) {
+    assert.throws(() => validatePackagePaths(runtimeFiles.filter(path => path !== required)), /missing/)
+  }
 })
 
 test('repository audit rejects private data paths before reading their contents', () => {

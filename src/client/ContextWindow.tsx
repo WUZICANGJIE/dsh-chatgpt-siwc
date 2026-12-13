@@ -23,27 +23,27 @@ export function ContextWindow({accountId, model, controller, busy}: {
     void controller.run('setContextWindow', {accountId, modelId: model.id, contextWindow})
   }
   return <div style={{display: 'grid', gap: 10, margin: '16px 0'}}>
-    <label htmlFor="dsh-siwc-context-window">上下文窗口（token）</label>
+    <label htmlFor="dsh-siwc-context-window">Context window (tokens)</label>
     <div style={row}>
       <input id="dsh-siwc-context-window" type="text" inputMode="numeric" value={value}
-        placeholder={model.defaultContextWindow?.toString() ?? '使用服务端默认值'}
+        placeholder={model.defaultContextWindow?.toString() ?? 'Server default'}
         disabled={busy} aria-invalid={invalid} aria-describedby="dsh-siwc-context-details"
         onChange={event => { setValue(event.target.value) }}
         style={{color: 'inherit', background: 'var(--dsw-alias-bg-base, transparent)',
           border: '1px solid var(--dsw-alias-border-default, color-mix(in srgb, currentColor 14%, transparent))',
           borderRadius: 6, padding: '6px 10px', font: 'inherit', flex: '1 1 200px', minWidth: 0}} />
-      <Button size="sm" variant="outline" disabled={busy || !changed || invalid} onClick={() => { save(number) }}>保存</Button>
+      <Button size="sm" variant="outline" disabled={busy || !changed || invalid} onClick={() => { save(number) }}>Save</Button>
       <Button size="sm" variant="ghost" disabled={busy || model.contextWindowOverride === undefined}
-        onClick={() => { save(null) }}>恢复默认</Button>
+        onClick={() => { save(null) }}>Reset</Button>
     </div>
     {invalid && <p role="alert" style={hint}>{aboveMaximum
-      ? `请输入不超过 ${model.maxContextWindow!.toLocaleString()} 的数值。`
-      : '请输入正整数 token 数。'}</p>}
+      ? `Enter at most ${model.maxContextWindow!.toLocaleString()} tokens.`
+      : 'Enter a positive whole number.'}</p>}
     <div id="dsh-siwc-context-details" style={{display: 'grid', gap: 4}}>
-      <p style={hint}>当前：{tokens(model.contextWindow)} · 默认：{tokens(model.defaultContextWindow)} · 最大：{tokens(model.maxContextWindow)}</p>
-      <p style={hint}>保存后，后续请求的上下文计算与自动压缩使用新值。实际容量由服务端决定。</p>
+      <p style={hint}>Current: {tokens(model.contextWindow)} · Default: {tokens(model.defaultContextWindow)} · Max: {tokens(model.maxContextWindow)}</p>
+      <p style={hint}>Applies to future requests and automatic compaction. The server determines the actual limit.</p>
     </div>
   </div>
 }
 
-function tokens(value?: number): string { return value === undefined ? '未知' : value.toLocaleString() }
+function tokens(value?: number): string { return value === undefined ? 'Unknown' : value.toLocaleString() }

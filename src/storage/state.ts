@@ -1,10 +1,10 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { credentialKey, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { z } from 'zod'
 import { AuthError, SiwcAuth, type Credential, type Registration } from '../auth/index.js'
 
 import { accountId, cacheSettings, credential, decode, emptyPreferences, project, registration, stripUndefined,
-  type AccountState, type CacheSettings, type CapabilityEntry, type CapabilityStatus, type StoredState, type Usage } from './accounts.js'
+  type AccountState, type CacheSettings, type CapabilityEntry, type CapabilityStatus, type StoredState } from './accounts.js'
 export type { CacheSettings, CapabilityEntry, CapabilityStatus, StoredState } from './accounts.js'
 
 export interface PublicAccount {id: string; email?: string; authenticated: boolean; planEnabled: boolean}
@@ -12,9 +12,6 @@ export interface ConnectionValue {
   id: string; accountId: string; accessToken: string; grantEpoch: number
   activeGeneration: number; credentialGeneration: number; replayScope: string; legacyConnectionId?: string
   capabilities?: StoredState['capabilities']; cacheSettings?: CacheSettings
-}
-export interface DiagnosticsSecretRecord {
-  keyId: string; secret: Buffer; createdAt: number; expiresAt: number
 }
 
 export function deriveReplayScope(profileScope: string, accountId: string, grantEpoch = 1): string {
@@ -66,54 +63,20 @@ async function waitForConnection<T>(operation: Promise<T>, signal?: AbortSignal)
 /** Every mutation uses DSH's cross-process read/modify/write transaction. */
 export class ConnectionStore {
   private readonly key
-  private readonly diagnosticsKey
   readonly profileScope: string
   constructor(private readonly provider: Pick<CredentialProvider, 'readRecord' | 'modifyRecord'>, profileDir: string,
     private readonly auth: Pick<SiwcAuth, 'refresh' | 'revoke'>) {
     this.profileScope = createHash('sha256').update(profileDir).digest('hex')
-    this.key = credentialKey('chatgpt-siwc', `profile-${this.profileScope}`)
-    this.diagnosticsKey = credentialKey('chatgpt-siwc', `diagnostics-${this.profileScope}`)
+    this.key = credentialKey('chatgpt-siwc-lite', `profile-${this.profileScope}`)
   }
   async hostId(): Promise<string> {
-    const record = await this.provider.modifyRecord(credentialKey('chatgpt-siwc', 'host'), async current => {
+    const record = await this.provider.modifyRecord(credentialKey('chatgpt-siwc-lite', 'host'), async current => {
       if (current) return undefined
       return { kind: 'grant', payload: { hostId: `urn:uuid:${randomUUID()}` } }
     })
     const result = z.object({hostId: z.string().min(1)}).safeParse(record?.kind === 'grant' ? record.payload : undefined)
     if (!result.success) throw new Error('ChatGPT 主机标识记录无效。')
     return result.data.hostId
-  }
-  async diagnosticsSecret(now = Date.now(), ttlMsOrProfileKey?: number | string, forceRotate = false): Promise<DiagnosticsSecretRecord> {
-    const ttlMs = typeof ttlMsOrProfileKey === 'number' ? ttlMsOrProfileKey : 24 * 60 * 60_000
-    const secretSchema = z.object({
-      keyId: z.string().min(1),
-      secret: z.string().regex(/^[a-f0-9]{64}$/),
-      createdAt: z.number().int().nonnegative(),
-      expiresAt: z.number().int().nonnegative(),
-    })
-    const record = await this.provider.modifyRecord(this.diagnosticsKey, async current => {
-      if (!forceRotate && current?.kind === 'grant') {
-        const parsed = secretSchema.safeParse(current.payload)
-        if (parsed.success && parsed.data.expiresAt > now) return undefined
-      }
-      return {
-        kind: 'grant',
-        payload: {
-          keyId: randomUUID(),
-          secret: randomBytes(32).toString('hex'),
-          createdAt: now,
-          expiresAt: now + ttlMs,
-        },
-      }
-    })
-    const parsed = secretSchema.safeParse(record?.kind === 'grant' ? record.payload : undefined)
-    if (!parsed.success) throw new Error('ChatGPT 诊断密钥记录无效。')
-    return {
-      keyId: parsed.data.keyId,
-      secret: Buffer.from(parsed.data.secret, 'hex'),
-      createdAt: parsed.data.createdAt,
-      expiresAt: parsed.data.expiresAt,
-    }
   }
   private async readAccounts(): Promise<AccountState> { return decode(await this.provider.readRecord(this.key)) }
   private async modify(mutate: (state: AccountState) => void | Promise<void>): Promise<AccountState> {
@@ -180,20 +143,6 @@ export class ConnectionStore {
       selected.credential = parsed
       state.activeAccountId = id
       state.revision++
-    })
-  }
-  async recordUsage(id: string, usage: Usage): Promise<void> {
-    await this.modify(state => {
-      const selected = state.accounts.find(account => account.id === id)
-      if (!selected) return
-      for (const key of ['requests', 'inputTokens', 'outputTokens', 'cachedTokens'] as const) selected.usage[key] += usage[key]
-      if (usage.cacheWriteTokens !== undefined) {
-        selected.usage.cacheWriteTokens = (selected.usage.cacheWriteTokens ?? 0) + usage.cacheWriteTokens
-      }
-      if (usage.cacheMeasuredInputTokens !== undefined && usage.cacheMeasuredTokens !== undefined) {
-        selected.usage.cacheMeasuredInputTokens = (selected.usage.cacheMeasuredInputTokens ?? 0) + usage.cacheMeasuredInputTokens
-        selected.usage.cacheMeasuredTokens = (selected.usage.cacheMeasuredTokens ?? 0) + usage.cacheMeasuredTokens
-      }
     })
   }
   async setCacheSettings(settings: CacheSettings): Promise<StoredState> {

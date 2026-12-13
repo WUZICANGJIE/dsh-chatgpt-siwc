@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" fill="none" role="img" aria-label="ChatGPT Connector">
+  <defs>
+    <linearGradient id="siwc-a" x1="18" y1="7" x2="18" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#54ECE7" />
+      <stop offset="1" stop-color="#658EFF" />
+    </linearGradient>
+  </defs>
+  <g stroke="url(#siwc-a)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 8h12a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-7l-6.5 4.5V24A3.8 3.8 0 0 1 8 20v-8a4 4 0 0 1 4-4Z" />
+    <path d="M13.5 16h9m-3.6-3.6 3.6 3.6-3.6 3.6" />
+  </g>
+</svg>

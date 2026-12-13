@@ -1,5 +1,3 @@
-import { RequestDiagnostics } from '../src/diagnostics/requests.js'
-import type { RequestDiagnostic } from '../src/diagnostics/types.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -237,22 +235,31 @@ test('disposing the adapter terminates an active socket without replaying its vi
   } finally { adapter.dispose(); await server.close() }
 })
 
-test('adapter captures raw server cache evidence and wire identity before usage normalization', async () => {
-  const records: RequestDiagnostic[] = []
-  const diagnostics = new RequestDiagnostics({record: value => {records.push(value)}}, () => 'conversation')
-  const event = completed('private-server-response')
-  const response = event.response as Record<string, unknown>
-  response.model = model
-  const adapter = new ChatGPTSiwcAdapter(dependencies({diagnostics, websocket: false,
-    fetch: async url => String(url).endsWith('/models') ? catalog() : new Response(`data: ${JSON.stringify(event)}\n\n`),
-  }))
+test('auxiliary WebSocket overflow rejects the call without replay', async () => {
+  const server = await fixture(socket => {
+    socket.send(JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: 'x'.repeat(257) }))
+    socket.send(JSON.stringify(completed('oversized')))
+  })
+  const adapter = new ChatGPTSiwcAdapter(dependencies({ socketFactory: server.socketFactory }))
   try {
-    await assembled(adapter)
-    assert.equal(records[0].metering?.cache, 'positive')
-    assert.equal(records[0].metering?.reportedCachedTokens, 4)
-    assert.equal(records[0].server?.model, model)
-    assert.match(records[0].routing!.wireSessionHash, /^[a-f0-9]{64}$/)
-    assert.equal(JSON.stringify(records).includes('private-server-response'), false)
-    assert.equal(JSON.stringify(records).includes('synthetic-access'), false)
-  } finally {adapter.dispose()}
+    await assert.rejects(assembled(adapter, options({ purpose: 'session-title', maxTokens: 64 })),
+      { code: 'SIWC_AUXILIARY_OUTPUT_LIMIT' })
+    assert.equal(server.messages.length, 1)
+    assert.equal('max_output_tokens' in server.messages[0], false)
+  } finally { adapter.dispose(); await server.close() }
+})
+
+test('adapter forwards normalized protocol usage once without local recording', async () => {
+  const hooks = { diagnostics: { begin: () => assert.fail('unexpected diagnostics') }, onUsage: () => assert.fail('unexpected recording') }
+  const adapter = new ChatGPTSiwcAdapter({ ...dependencies({ websocket: false,
+    fetch: async url => String(url).endsWith('/models') ? catalog() : sse('fixture-response'),
+  }), ...hooks })
+  try {
+    const chunks = []
+    for await (const chunk of adapter.stream(options())) chunks.push(chunk)
+    assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage'), [
+      { type: 'usage', usage: { inputTokens: 8, cacheReadTokens: 4, outputTokens: 2 } },
+    ])
+    assert.equal(chunks.at(-1)?.type, 'finish')
+  } finally { adapter.dispose() }
 })

@@ -367,19 +367,18 @@ test('DSH auto-review request preserves review instructions with server-managed 
   await assert.rejects(buildRequest(options({temperature: 0.5}), context), {code: 'SIWC_UNSUPPORTED_PARAMETER'})
 })
 
-test('prepared call picks up renewed token in same activeGeneration, rejects changed epoch/generation, and deduplicates terminal usage', async () => {
+test('prepared call picks up renewed token in same activeGeneration, rejects changed epoch/generation, and forwards terminal usage', async () => {
   let current: ProviderConnection = {
     id: 'acct-1:1', accountId: 'acct-1', grantEpoch: 1, activeGeneration: 1, credentialGeneration: 1,
     replayScope: 'scope-1', accessToken: 'synthetic-token-v1',
   }
   const seenAuth: string[] = []
-  const usages: number[] = []
+  const usages: StreamChunk[] = []
   const bodies: Record<string, unknown>[] = []
   let callIndex = 0
   const adapter = new ChatGPTSiwcAdapter({
     connection: async () => current,
     authorize: async () => {},
-    onUsage: usage => { usages.push(usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)) },
     enhancements: () => ({ cacheOptions: { mode: 'implicit', ttl: '30m' } }),
     fetch: async (url, init) => {
       if (String(url).endsWith('/models')) {
@@ -421,15 +420,18 @@ test('prepared call picks up renewed token in same activeGeneration, rejects cha
 
   const prepared = await adapter.prepareCall('chatgpt-siwc', context.model)
   current = { ...current, credentialGeneration: 2, accessToken: 'synthetic-token-v2' }
-  for await (const _chunk of prepared.stream(options())) { /* consume */ }
+  for await (const chunk of prepared.stream(options())) {
+    if (chunk.type === 'usage') usages.push(chunk)
+  }
   assert.deepEqual(seenAuth, ['Bearer synthetic-token-v2'])
-  assert.deepEqual(usages, [50])
+  assert.deepEqual(usages, [{ type: 'usage', usage: {
+    inputTokens: 20, cacheReadTokens: 20, cacheWriteTokens: 10, outputTokens: 5,
+  } }])
   assert.deepEqual(bodies[0].prompt_cache_options, { mode: 'implicit', ttl: '30m' })
 
   await assert.rejects(async () => {
     for await (const _chunk of prepared.stream(options())) { /* consume */ }
   })
-  assert.deepEqual(usages, [50, 30])
   assert.equal(adapter.capabilities.status('scope-1', context.model, 'prompt_cache_options'), 'unsupported')
 
   current = { ...current, id: 'acct-1:2', activeGeneration: 2 }

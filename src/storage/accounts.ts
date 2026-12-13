@@ -11,9 +11,6 @@ export const credential = registration.extend({
   idToken: z.string().min(1), grantedScopes: z.array(z.string()), receivedAt: z.number(),
   expiresAt: z.number(), earliestRefreshAt: z.number().optional(),
 })
-const usage = z.object({requests: z.number(), inputTokens: z.number(), outputTokens: z.number(), cachedTokens: z.number(),
-  cacheWriteTokens: z.number().nonnegative().optional(),
-  cacheMeasuredInputTokens: z.number().nonnegative().optional(), cacheMeasuredTokens: z.number().nonnegative().optional()})
 export const capabilityStatus = z.enum(['unknown', 'supported', 'unsupported'])
 export const capabilityEntry = z.object({
   status: capabilityStatus,
@@ -23,11 +20,10 @@ export const capabilityEntry = z.object({
 export const modelCapabilities = z.record(z.string(), capabilityEntry)
 export const cacheSettings = z.object({
   ttl: z.enum(['30m', '12h']).optional(),
-  comparisonDiagnostics: z.boolean().optional(),
   configurationUpdate: z.boolean().optional(),
   toolAdditions: z.boolean().optional(),
 })
-const preferences = z.object({authorizedSessions: z.array(z.string()), allowBackground: z.boolean(), usage,
+const preferences = z.object({authorizedSessions: z.array(z.string()), allowBackground: z.boolean(),
   contextWindows: z.record(z.string(), z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).default({}),
   grantEpoch: z.number().int().positive().optional(),
   credentialGeneration: z.number().int().positive().optional(),
@@ -42,7 +38,6 @@ const schema = z.object({schemaVersion: z.literal(3), revision: z.number().int()
 export type Account = z.infer<typeof account>
 export type AccountState = z.infer<typeof schema>
 export type StoredState = z.infer<typeof legacy> & {accountId?: string; activeGeneration: number}
-export type Usage = z.infer<typeof usage>
 export type CapabilityStatus = z.infer<typeof capabilityStatus>
 export type CapabilityEntry = z.infer<typeof capabilityEntry>
 export type CacheSettings = z.infer<typeof cacheSettings>
@@ -62,8 +57,7 @@ export function stripUndefined<T>(value: T): T {
   return value
 }
 export function emptyPreferences(): z.infer<typeof preferences> {
-  return {authorizedSessions: [], allowBackground: true, contextWindows: {},
-    usage: {requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0}}
+  return {authorizedSessions: [], allowBackground: true, contextWindows: {}}
 }
 export function project(state: AccountState): StoredState {
   const value = state.accounts.find(account => account.id === state.activeAccountId) ?? state.defaults

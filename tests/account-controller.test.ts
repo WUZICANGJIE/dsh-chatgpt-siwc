@@ -1,14 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import test from 'node:test'
 import type { CredentialKey, CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Controller } from '../src/api/controller.js'
 import { AuthError, SiwcAuth, type Credential, type SignInAttempt, type SignInOptions } from '../src/auth/index.js'
-import { DiagnosticsStore } from '../src/diagnostics/store.js'
 import { ConnectionStore, deriveReplayScope } from '../src/storage/state.js'
 
 function assertJsonValue(value: unknown): void {
@@ -195,7 +191,7 @@ test('cancelled or superseded login completions cannot replace the active accoun
   } finally { await value.close() }
 })
 
-test('completed stream usage remains assigned to its account after switching', async () => {
+test('a completed stream leaves no per-account statistics in state or settings', async () => {
   const value = await fixture()
   try {
     await value.controller.setBackgroundAllowed(true)
@@ -205,24 +201,10 @@ test('completed stream usage remains assigned to its account after switching', a
     await value.store.connect(credential('b'))
     const b = (await value.store.activeAccountId())!
     await value.controller.switchAccount(b)
-    assert.deepEqual((await value.controller.status()).usage, {requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0})
+    assert.equal('usage' in await value.controller.status(), false)
     const restored = await value.controller.switchAccount(value.a)
-    assert.deepEqual(restored.usage, {requests: 1, inputTokens: 12, outputTokens: 3, cachedTokens: 4,
-      cacheMeasuredInputTokens: 12, cacheMeasuredTokens: 4})
-  } finally { await value.close() }
-})
-
-test('controller records explicit zero cache usage and excludes absent cache metering from hit totals', async () => {
-  const value = await fixture([4, undefined, 0])
-  try {
-    for (let index = 0; index < 3; index++) {
-      const call = await value.controller.adapter.prepareCall('chatgpt-siwc', 'model-a')
-      for await (const _chunk of call.stream({provider: 'chatgpt-siwc', model: 'model-a',
-        messages: [{role: 'user', content: [{type: 'text', text: 'Fixture request'}]}]})) {}
-    }
-    await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual((await value.controller.status()).usage, {requests: 3, inputTokens: 36, outputTokens: 9,
-      cachedTokens: 4, cacheMeasuredInputTokens: 24, cacheMeasuredTokens: 4})
+    assert.equal('usage' in restored, false)
+    assert.equal('usage' in await value.store.read(), false)
   } finally { await value.close() }
 })
 
@@ -271,76 +253,6 @@ test('context window settings persist per account and feed DSH model resolution'
   } finally { await value.close() }
 })
 
-test('restarted Controller loads persisted diagnostics secret before first request and matches prefix baseline', async () => {
-  const originalFetch = globalThis.fetch
-  const profileDir = mkdtempSync(join(tmpdir(), 'dsh-siwc-ctrl-diag-'))
-  let turn = 0
-  globalThis.fetch = async (input) => {
-    if (String(input).endsWith('/models')) {
-      return Response.json({ models: [{ slug: 'model-a', display_name: 'Model A', visibility: 'list' }] })
-    }
-    turn++
-    return new Response(`data: ${JSON.stringify({
-      type: 'response.completed',
-      response: {
-        id: `resp-turn-${turn}`,
-        output: [{ type: 'message', id: `msg-turn-${turn}`, role: 'assistant', content: [{ type: 'output_text', text: `Reply ${turn}` }] }],
-        usage: { input_tokens: 20, output_tokens: 4, input_tokens_details: { cached_tokens: 10 } },
-      },
-    })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
-  }
-  const credentials = new MemoryCredentials()
-  const auth = new FixtureAuth()
-  try {
-    const store1 = new ConnectionStore(credentials, profileDir, auth)
-    await store1.connect(credential('a'))
-    const diag1 = new DiagnosticsStore(profileDir)
-    const controller1 = new Controller(store1, () => ({ origin: 'user' }), undefined, auth, async () => {}, undefined, {
-      sessionScope: profileDir, websocket: false,
-    }, undefined, diag1)
-
-    const user1 = { role: 'user' as const, content: [{ type: 'text' as const, text: 'Hello turn 1' }] }
-    const assembler1 = new BlockAssembler()
-    const call1 = await controller1.adapter.prepareCall('chatgpt-siwc', 'model-a')
-    for await (const chunk of call1.stream({
-      provider: 'chatgpt-siwc', model: 'model-a', sessionId: SessionId('sess-restart'), messages: [user1],
-    })) {
-      assembler1.push(chunk)
-    }
-    const assistant1 = assembler1.message({
-      provider: 'chatgpt-siwc', model: 'model-a', replayState: assembler1.replayState,
-    })
-    const status1 = await controller1.status()
-    const firstRecord = status1.diagnostics?.recent[0]
-    assert.ok(firstRecord)
-    await controller1.dispose()
-
-    const store2 = new ConnectionStore(credentials, profileDir, auth)
-    const diag2 = new DiagnosticsStore(profileDir)
-    const controller2 = new Controller(store2, () => ({ origin: 'user' }), undefined, auth, async () => {}, undefined, {
-      sessionScope: profileDir, websocket: false,
-    }, undefined, diag2)
-    try {
-      const user2 = { role: 'user' as const, content: [{ type: 'text' as const, text: 'Hello turn 2' }] }
-      const call2 = await controller2.adapter.prepareCall('chatgpt-siwc', 'model-a')
-      for await (const _chunk of call2.stream({
-        provider: 'chatgpt-siwc', model: 'model-a', sessionId: SessionId('sess-restart'), messages: [user1, assistant1, user2],
-      })) {}
-      const status2 = await controller2.status()
-      const secondRecord = status2.diagnostics?.recent[0]
-      assert.ok(secondRecord)
-      assert.equal(secondRecord.prefix?.change, 'append')
-      assert.equal(secondRecord.baselineRequestId, firstRecord.id)
-      assert.equal(secondRecord.keyId, firstRecord.keyId)
-    } finally {
-      await controller2.dispose()
-    }
-  } finally {
-    globalThis.fetch = originalFetch
-    rmSync(profileDir, { recursive: true, force: true })
-  }
-})
-
 test('cacheSettings persist, probe capabilities, hydrate across Controller restart, and fallback on unsupported parameters', async () => {
   const originalFetch = globalThis.fetch
   const bodies: Record<string, unknown>[] = []
@@ -384,15 +296,13 @@ test('cacheSettings persist, probe capabilities, hydrate across Controller resta
       sessionScope: profileDir, websocket: false,
     })
 
-    const updated = await controller1.setCacheSettings({
+    const updated = await store1.setCacheSettings({
       ttl: '12h',
-      comparisonDiagnostics: true,
       configurationUpdate: true,
       toolAdditions: true,
     })
     assert.deepEqual(updated.cacheSettings, {
       ttl: '12h',
-      comparisonDiagnostics: true,
       configurationUpdate: true,
       toolAdditions: true,
     })
@@ -421,10 +331,11 @@ test('cacheSettings persist, probe capabilities, hydrate across Controller resta
       sessionScope: profileDir, websocket: false,
     })
     try {
-      const status2 = await controller2.status()
+      // A status request on reconnect hydrates the in-memory capability cache.
+      await controller2.status()
+      const status2 = await store2.read()
       assert.deepEqual(status2.cacheSettings, {
         ttl: '12h',
-        comparisonDiagnostics: true,
         configurationUpdate: true,
         toolAdditions: true,
       })
@@ -444,7 +355,6 @@ test('cacheSettings persist, probe capabilities, hydrate across Controller resta
       assert.deepEqual(bodies[1].prompt_cache_options, {
         mode: 'implicit',
         ttl: '12h',
-        comparison_response_id: 'resp-ok-1',
       })
       assert.equal('prompt_cache_options' in bodies[2], false)
       assert.equal(controller2.adapter.capabilities.status(replayScope, 'model-a', 'prompt_cache_options'), 'unsupported')

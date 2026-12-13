@@ -70,7 +70,7 @@ test('dynamic registration exchanges issued client ID and the exact loopback/PKC
   const attempt = await f.begin();
   const authorization = new URL(attempt.authorizationUrl);
   assert.equal(authorization.searchParams.get('client_id'), 'dynamic_agent_client');
-  assert.equal(authorization.searchParams.get('agent_name_hint'), 'DSH ChatGPT SIWC');
+  assert.equal(authorization.searchParams.get('agent_name_hint'), 'DSH ChatGPT Connector');
   assert.equal(new URL(authorization.searchParams.get('redirect_uri')!).hostname, '127.0.0.1');
   const response = await fetch(callback(attempt));
   assert.equal(response.status, 200);

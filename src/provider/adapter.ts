@@ -1,16 +1,14 @@
 import type { CacheSettings } from '../storage/state.js'
-import type { RequestDiagnostics, RequestTrace } from '../diagnostics/requests.js'
-import type { RequestCategory, RequestDiagnostic } from '../diagnostics/types.js'
 import {
   LlmAdapter, LlmError, attributionHeaders, resolveRetryPolicy,
-  type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type StreamChunk, type TokenUsage,
+  type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type StreamChunk,
   type ImageAttachmentAccessResolver,
 } from '@deepseek-ai/dsh-llm'
 import { CapabilityRegistry, requestCapabilityProbes, type CapabilityProbe, type CapabilityStatus, type ProviderCapability } from './capabilities.js'
 import { fetchCatalog, type CatalogModel } from './catalog.js'
 import { checkResponse, ProviderError } from './errors.js'
-import { buildRequest, type RequestEnhancements, type ResolveImage } from './request.js'
-import { parseEvents, parseUsage } from './stream.js'
+import { auxiliaryLimits, buildRequest, type RequestEnhancements, type ResolveImage } from './request.js'
+import { parseEvents } from './stream.js'
 import { readResponseEvents } from './sse.js'
 import type { DurabilityDiagnostic } from './durability.js'
 import type { ReplayContext } from './replay.js'
@@ -25,15 +23,12 @@ export interface ProviderConnection {
 }
 
 export interface ProviderDependencies {
-  diagnostics?: RequestDiagnostics
-  diagnosticCategory?: RequestCategory
   connection(signal?: AbortSignal, rejectedAccessToken?: string): Promise<ProviderConnection>
   authorize(options: GenerateOptions, connection: ProviderConnection): Promise<void>
   image?: ResolveImage
   imageAccess?: ImageAttachmentAccessResolver
   contextWindow?(connection: ProviderConnection, model: CatalogModel): Promise<number | undefined>
   sessionKind?(options: GenerateOptions): 'conversation' | 'subagent' | 'other'
-  onUsage?(usage: TokenUsage, connection: ProviderConnection): void
   onSuccess?(connection: ProviderConnection): void
   onError?(error: ProviderError, connection: ProviderConnection): void
   enhancements?: RequestEnhancements | ((options: GenerateOptions, connection: ProviderConnection) => RequestEnhancements | undefined)
@@ -92,12 +87,12 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     const connection = await this.dependencies.connection(signal)
     return {
       model: await this.resolve(connection, provider, model, signal),
-      stream: (options: GenerateOptions) => this.streamConnection(connection, options, true),
+      stream: (options: GenerateOptions) => this.streamConnection(options, connection),
     }
   }
 
   override async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
-    yield* this.streamConnection(await this.dependencies.connection(options.signal), options, false)
+    yield* this.streamConnection(options)
   }
 
   private async catalog(connection: ProviderConnection, refresh = false, signal?: AbortSignal) {
@@ -129,8 +124,8 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     }
   }
 
-  private async resolveActiveConnection(prepared: ProviderConnection, optionsSignal?: AbortSignal, fromPrepare = false): Promise<ProviderConnection> {
-    if (!fromPrepare || (prepared.activeGeneration === undefined && prepared.credentialGeneration === undefined && prepared.grantEpoch === undefined)) {
+  private async resolveActiveConnection(prepared: ProviderConnection, optionsSignal?: AbortSignal): Promise<ProviderConnection> {
+    if (prepared.activeGeneration === undefined && prepared.credentialGeneration === undefined && prepared.grantEpoch === undefined) {
       return prepared
     }
     const latest = await this.dependencies.connection(combineSignals(optionsSignal, prepared.signal))
@@ -153,26 +148,25 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     return next
   }
 
-  private async *streamConnection(prepared: ProviderConnection, options: GenerateOptions, fromPrepare = false): AsyncGenerator<StreamChunk> {
+  private async *streamConnection(options: GenerateOptions, prepared?: ProviderConnection): AsyncGenerator<StreamChunk> {
+    const guard = startAuxiliaryGuard(options)
+    const callSignal = guard ? combineSignals(options.signal, guard.signal) : options.signal
     let connection = prepared
-    let signal = combineSignals(options.signal, connection.signal)
-    let trace: RequestTrace | undefined
-    let outcome: RequestDiagnostic['outcome'] = 'cancelled'
-    let replayScope = resolveReplayScope(this.dependencies.sessionScope ?? 'standalone', connection)
-    let recordTerminalUsage: ((usage: TokenUsage, responseId?: string) => void) | undefined
+    let stage: FailureStage = 'prepare'
     try {
+      callSignal?.throwIfAborted()
+      prepared?.signal?.throwIfAborted()
+      connection = prepared
+        ? await this.resolveActiveConnection(prepared, callSignal)
+        : await this.dependencies.connection(callSignal)
+      const signal = combineSignals(callSignal, connection.signal)
+      const replayScope = resolveReplayScope(this.dependencies.sessionScope ?? 'standalone', connection)
       signal?.throwIfAborted()
-      connection = await this.resolveActiveConnection(prepared, options.signal, fromPrepare)
-      signal = combineSignals(options.signal, connection.signal)
-      replayScope = resolveReplayScope(this.dependencies.sessionScope ?? 'standalone', connection)
-      trace = this.dependencies.diagnostics?.begin(connection, options, this.dependencies.diagnosticCategory)
-      signal?.throwIfAborted()
-      await this.dependencies.authorize(options, connection)
+      await this.dependencies.authorize(guard ? { ...options, signal } : options, connection)
       const model = (await this.catalog(connection, false, signal)).find(model => model.id === options.model)
       if (!model) throw new LlmError('该模型当前未列入 ChatGPT 账号目录。', 'SIWC_MODEL_UNAVAILABLE')
       validateCapabilities(model, options)
       const sessionId = requestSessionId(this.dependencies.sessionScope ?? 'standalone', replayScope, options)
-      trace?.wireSession(sessionId)
       const context: ReplayContext = {
         connectionId: connection.id, replayScope, model: options.model, sessionId, wireSessionId: sessionId,
         ...(connection.legacyConnectionId ? { legacyConnectionId: connection.legacyConnectionId } : {}),
@@ -181,72 +175,50 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
       const rawEnhancements = typeof this.dependencies.enhancements === 'function'
         ? this.dependencies.enhancements(options, connection) : this.dependencies.enhancements
       const confirmedResponseIds = options.sessionId && this.dependencies.websocket !== false
-        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context, value => trace?.durability(value)) : undefined
+        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context) : undefined
       signal?.throwIfAborted()
       const budget = createAttemptBudget()
-      const seenUsageKeys = new Set<string>()
-      let attemptUsageCounted = false
-      let lastResponseId: string | undefined
-      recordTerminalUsage = (usage: TokenUsage, responseId = lastResponseId) => {
-        trace?.usage(usage)
-        const accountKey = connection.accountId ?? connection.id
-        const dedupKey = responseId ? `${accountKey}:${responseId}` : undefined
-        if (dedupKey && seenUsageKeys.has(dedupKey)) return
-        if (!dedupKey && attemptUsageCounted) return
-        attemptUsageCounted = true
-        if (dedupKey) seenUsageKeys.add(dedupKey)
-        this.dependencies.onUsage?.(usage, connection)
-      }
       const useSocket = options.sessionId && this.dependencies.websocket !== false
-      if (!useSocket) trace?.decision({mode: 'http', reason: options.sessionId ? 'websocket-disabled' : 'independent-call'})
       while (true) {
+        stage = 'request'
         const enhancements = this.filterEnhancements(replayScope, options.model, rawEnhancements)
-        const { body, identities, replayStats } = await buildRequest(
+        const { body, identities } = await buildRequest(
           { ...options, signal }, context, this.dependencies.image, this.dependencies.imageAccess, enhancements,
         )
-        trace?.replay(replayStats)
-        trace?.body(body)
-        attemptUsageCounted = false
-        lastResponseId = undefined
         let observedOutput = false
         let sentCapabilities: CapabilityProbe[] = []
         const onRequestBody = (wireBody: Record<string, unknown>) => {
           sentCapabilities = requestCapabilityProbes(wireBody)
         }
         try {
+          stage = 'stream'
           const events = useSocket
             ? this.transport.stream({
                 body, sessionId, connectionId: connection.id, accessToken: connection.accessToken,
                 credentialGeneration: connection.credentialGeneration, signal, confirmedResponseIds,
                 sessionKind: this.dependencies.sessionKind?.(options), budget, onRequestBody,
-                onDecision: decision => { attemptUsageCounted = false; trace?.decision(decision) },
-                onDisconnect: trace?.disconnect,
-                onTiming: (stage, ts) => { if (stage === 'request-sent') attemptUsageCounted = false; trace?.timing(stage, ts) },
               })
-            : this.httpEvents(body, sessionId, connection, signal, budget, trace, onRequestBody)
-          for await (const chunk of parseEvents(this.observeEvents(events, trace, (usage, responseId) => {
-            lastResponseId = responseId ?? lastResponseId
-            recordTerminalUsage?.(usage, responseId)
-          }), identities, context, signal)) {
-            if (chunk.type === 'usage') recordTerminalUsage?.(chunk.usage, lastResponseId)
-            else if (chunk.type === 'finish') {
-              outcome = 'completed'
+            : this.httpEvents(body, sessionId, connection, signal, budget, onRequestBody)
+          for await (const chunk of parseEvents(events, identities, context, signal)) {
+            if (guard) {
+              signal?.throwIfAborted()
+              guard.check(chunk)
+            }
+            if (chunk.type === 'finish') {
               for (const {capability: cap} of sentCapabilities) {
                 const previous = this.capabilities.status(replayScope, options.model, cap)
                 this.capabilities.record(replayScope, options.model, cap, 'supported')
                 if (previous === 'unknown') await this.dependencies.onCapability?.(options.model, cap, 'supported', connection)
               }
+              if (guard) signal?.throwIfAborted()
               this.dependencies.onSuccess?.(connection)
-            } else {
+            } else if (chunk.type !== 'usage') {
               observedOutput = true
             }
             yield chunk
           }
           break
         } catch (error) {
-          if (error instanceof ProviderError && error.event) {
-            this.inspectTerminalEvent(error.event, trace, recordTerminalUsage)
-          }
           let unsupportedMatched = false
           if (!observedOutput) {
             for (const {capability: cap} of sentCapabilities) {
@@ -263,29 +235,12 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
         }
       }
     } catch (error) {
-      outcome = signal?.aborted ? 'cancelled' : 'failed'
-      if (error instanceof ProviderError) this.dependencies.onError?.(error, connection)
+      // Only external cancellation is silent. The local guard aborts on real failures.
+      if (!options.signal?.aborted && !connection?.signal?.aborted) warnFailure(options.purpose, stage, error)
+      if (connection && error instanceof ProviderError) this.dependencies.onError?.(error, connection)
       throw error
-    } finally { trace?.finish(outcome) }
-  }
-
-  private inspectTerminalEvent(event: Record<string, unknown>, trace?: RequestTrace,
-    onTerminalUsage?: (usage: TokenUsage, responseId?: string) => void): void {
-    trace?.event(event)
-    const type = String(event.type ?? '')
-    if (type === 'response.completed' || type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
-      const resp = event.response && typeof event.response === 'object' ? event.response as Record<string, unknown> : undefined
-      const usage = parseUsage(resp?.usage ?? event.usage)
-      const responseId = typeof resp?.id === 'string' && resp.id ? resp.id : undefined
-      if (usage) onTerminalUsage?.(usage, responseId)
-    }
-  }
-
-  private async *observeEvents(events: AsyncIterable<Record<string, unknown>>, trace?: RequestTrace,
-    onTerminalUsage?: (usage: TokenUsage, responseId?: string) => void) {
-    for await (const event of events) {
-      this.inspectTerminalEvent(event, trace, onTerminalUsage)
-      yield event
+    } finally {
+      if (guard) clearTimeout(guard.timer)
     }
   }
 
@@ -296,14 +251,13 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
         body: JSON.stringify(body) }, budget)
   }
 
-  private async *httpEvents(body: Record<string, unknown>, sessionId: string, connection: ProviderConnection, signal: AbortSignal | undefined, budget: AttemptBudget, trace?: RequestTrace,
+  private async *httpEvents(body: Record<string, unknown>, sessionId: string, connection: ProviderConnection, signal: AbortSignal | undefined, budget: AttemptBudget,
     onRequestBody?: (body: Record<string, unknown>) => void) {
     signal?.throwIfAborted()
     if (budget.sendsUsed >= budget.maxSends) throw new LlmError('ChatGPT 请求重试次数已达上限。', 'SIWC_RETRY_EXHAUSTED')
     budget.sendsUsed++
     budget.attempt++
     onRequestBody?.(body)
-    trace?.timing('request-sent')
     const response = await this.http(body, { ...attributionHeaders(), authorization: `Bearer ${connection.accessToken}`,
       'session-id': sessionId }, signal, connection.id, budget)
     await checkResponse(response)
@@ -311,6 +265,57 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
       yield event
     }
   }
+}
+
+type FailureStage = 'prepare' | 'request' | 'stream'
+const warningPurposes = new Set(['session-title', 'compaction', 'timeline-report', 'auto-review'])
+const warningCodes = new Set([
+  'AUTH', 'QUOTA', 'EMPTY_RESPONSE', 'UNSUPPORTED_CONTENT',
+  'SIWC_AUXILIARY_OUTPUT_LIMIT', 'SIWC_AUXILIARY_TIMEOUT', 'SIWC_CONNECTION_CHANGED',
+  'SIWC_CONSENT_REQUIRED', 'SIWC_IMAGE_UNAVAILABLE', 'SIWC_INCOMPLETE', 'SIWC_INVALID_CATALOG',
+  'SIWC_INVALID_STREAM', 'SIWC_MODEL_UNAVAILABLE', 'SIWC_PROVIDER_ERROR', 'SIWC_RETRY_EXHAUSTED',
+  'SIWC_SOCKET_INTERRUPTED', 'SIWC_STREAM_INTERRUPTED', 'SIWC_TOOL_NAME_COLLISION', 'SIWC_UNKNOWN_TOOL',
+  'SIWC_UNSUPPORTED_OUTPUT', 'SIWC_UNSUPPORTED_PARAMETER', 'SIWC_UNSUPPORTED_REASONING',
+])
+
+function warnFailure(purpose: string | undefined, stage: FailureStage, error: unknown) {
+  try {
+    const code = error instanceof LlmError ? error.code : 'UNKNOWN'
+    if (code === 'ABORTED' || (error instanceof Error && error.name === 'AbortError')) return
+    const label = purpose === undefined ? 'conversation' : warningPurposes.has(purpose) ? purpose : 'other'
+    console.warn(`[chatgpt-siwc] purpose=${label} stage=${stage} code=${warningCodes.has(code) ? code : 'UNKNOWN'}`)
+  } catch { /* A warning must never replace the original failure. */ }
+}
+
+// SIWC has no wire limit for these DSH calls. Bound generated content locally,
+// approximating a token by four UTF-8 bytes, never exceeding the purpose ceiling.
+function startAuxiliaryGuard(options: GenerateOptions) {
+  const limits = auxiliaryLimits(options.purpose)
+  if (!limits) return
+  const maxBytes = 4 * Math.min(options.maxTokens ?? limits.maxTokens, limits.maxTokens)
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new LlmError('ChatGPT 辅助请求超时。', 'SIWC_AUXILIARY_TIMEOUT'))
+  }, limits.timeoutMs)
+  timer.unref()
+  // Final blocks can revise streamed reasoning. Check both views without double charging.
+  let streamed = 0
+  let finalized = 0
+  function check(chunk: StreamChunk) {
+    if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') streamed += Buffer.byteLength(chunk.text)
+    else if (chunk.type === 'tool-call-delta') streamed += Buffer.byteLength(chunk.argumentsDelta)
+    else if (chunk.type === 'block-end') {
+      const block = chunk.block
+      if (block.type === 'text' || block.type === 'reasoning') finalized += Buffer.byteLength(block.text)
+      else if (block.type === 'tool-call') finalized += Buffer.byteLength(block.arguments)
+    }
+    if (streamed > maxBytes || finalized > maxBytes) {
+      const error = new LlmError('ChatGPT 辅助请求输出超过本地上限。', 'SIWC_AUXILIARY_OUTPUT_LIMIT')
+      controller.abort(error)
+      throw error
+    }
+  }
+  return { signal: controller.signal, timer, check }
 }
 
 function validateCapabilities(model: CatalogModel, options: GenerateOptions): void {
