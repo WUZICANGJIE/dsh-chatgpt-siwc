@@ -114,6 +114,17 @@ test('completion snapshots correct revised text while preserving a longer stream
   assert.deepEqual(await replay(preserved.assembler), [shorterNative])
 })
 
+test('out-of-order summary parts do not append deltas to a stale display', async () => {
+  const { chunks, assembler } = await collect(responseEvents([
+    summaryEvent('response.reasoning_summary_text.delta', 1, 'later'),
+    summaryEvent('response.reasoning_summary_text.delta', 0, 'first'),
+    summaryEvent('response.reasoning_summary_text.delta', 0, ' part'),
+    summaryEvent('response.reasoning_summary_text.delta', 1, ' part'),
+  ], reasoning([])))
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'reasoning-delta').map(chunk => chunk.text), ['later'])
+  assert.deepEqual(assembler.blocks(), [{ type: 'reasoning', text: 'first part\n\nlater part' }])
+})
+
 test('a completed summary without deltas is displayed from its completion event', async () => {
   for (const type of ['response.reasoning_summary_text.done', 'response.reasoning_summary_part.done']) {
     const complete = '**Planning**\n\nInspect the result.'

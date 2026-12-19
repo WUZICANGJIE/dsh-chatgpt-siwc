@@ -14,6 +14,27 @@ function deferred<T = SiwcStatus>() {
 }
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
+test('each read publishes its result or error together with the end of its pending state', async t => {
+  const controller = new SiwcController({
+    async status() { return value(initial) },
+    async refreshModels() { throw new Error('Fixture transport failure') },
+  } as unknown as RemoteFace)
+  t.after(() => controller.dispose())
+  const snapshots: unknown[] = []
+  controller.subscribe(() => {
+    const {statusPending, modelsPending, status, modelsError} = controller.getSnapshot()
+    snapshots.push([statusPending, modelsPending, status?.activeAccountId, modelsError])
+  })
+  await controller.run('status')
+  await controller.run('refreshModels')
+  assert.deepEqual(snapshots, [
+    [true, undefined, undefined, undefined],
+    [false, undefined, 'fixture-a', undefined],
+    [false, true, 'fixture-a', undefined],
+    [false, false, 'fixture-a', '连接 DSH 服务失败，请重试。'],
+  ])
+})
+
 test('a delayed read cannot restore a previously active account after switching', async t => {
   const models = deferred()
   const statusRead = deferred()

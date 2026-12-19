@@ -15,7 +15,8 @@ export async function* readResponseEvents(response: Response, signal?: AbortSign
 export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
+  let partial = ''
+  let dataSize = 0
   let data: string[] = []
   const cancel = () => { void reader.cancel().catch(() => {}) }
   signal?.addEventListener('abort', cancel, { once: true })
@@ -23,18 +24,25 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
     while (true) {
       signal?.throwIfAborted()
       const next = await reader.read()
-      buffer += decoder.decode(next.value, { stream: !next.done })
-      if (buffer.length + data.reduce((size, line) => size + line.length, 0) > 8 * 1024 * 1024) {
+      const chunk = decoder.decode(next.value, { stream: !next.done })
+      if (partial.length + chunk.length + dataSize > 8 * 1024 * 1024) {
         throw new LlmError('ChatGPT SSE 事件超过大小限制。', 'SIWC_INVALID_STREAM')
       }
+      let start = 0
       let newline: number
-      while ((newline = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, newline).replace(/\r$/, '')
-        buffer = buffer.slice(newline + 1)
-        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+      while ((newline = chunk.indexOf('\n', start)) !== -1) {
+        const line = (partial + chunk.slice(start, newline)).replace(/\r$/, '')
+        partial = ''
+        start = newline + 1
+        if (line.startsWith('data:')) {
+          const value = line.slice(5).replace(/^ /, '')
+          dataSize += value.length
+          data.push(value)
+        }
         if (line !== '' || data.length === 0) continue
         const payload = data.join('\n')
         data = []
+        dataSize = 0
         if (payload === '[DONE]') continue
         let event: unknown
         try { event = JSON.parse(payload) } catch {
@@ -43,6 +51,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
         if (!event || typeof event !== 'object') throw new LlmError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
         yield event as Record<string, unknown>
       }
+      partial += chunk.slice(start)
       if (next.done) return
     }
   } finally {

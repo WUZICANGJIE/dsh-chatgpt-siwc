@@ -73,19 +73,20 @@ export class SiwcController {
     const generation = this.mutationGeneration
     const revision = this.modelsRevision
     const task = Promise.resolve().then(async () => {
+      const settled: ClientSnapshot = {[pendingField[action]]: false}
       try {
         const result = await this.invoke(action)
         if (this.disposed || generation !== this.mutationGeneration) return
-        if (result.ok) this.applyRead(action, result.value, revision)
-        else this.update({...this.snapshot, [errorField[action]]: result.error.message})
+        if (result.ok) settled.status = this.mergeRead(action, result.value, revision)
+        else settled[errorField[action]] = result.error.message
       } catch {
         if (!this.disposed && generation === this.mutationGeneration) {
-          this.update({...this.snapshot, [errorField[action]]: '连接 DSH 服务失败，请重试。'})
+          settled[errorField[action]] = '连接 DSH 服务失败，请重试。'
         }
       } finally {
         this.reads.delete(action)
         if (!this.disposed) {
-          this.update({...this.snapshot, [pendingField[action]]: false})
+          this.update({...this.snapshot, ...settled})
           this.schedulePoll()
         }
       }
@@ -95,18 +96,18 @@ export class SiwcController {
     return task
   }
 
-  private applyRead(action: ReadAction, result: SiwcStatus, revision: number): void {
+  private mergeRead(action: ReadAction, result: SiwcStatus, revision: number): SiwcStatus {
     let status = result
     const current = this.snapshot.status
     const sameAccount = current && current.activeAccountId === result.activeAccountId && current.authenticated === result.authenticated
-    if (current && action !== 'status' && !sameAccount) return
+    if (current && action !== 'status' && !sameAccount) return current
     if (current && action === 'refreshModels') {
       status = {...current, models: result.models, availability: result.availability, error: result.error}
       this.modelsRevision++
     } else if (current && sameAccount) {
       if (this.modelsRevision !== revision) status = {...status, models: current.models, availability: current.availability, error: current.error}
     }
-    this.update({...this.snapshot, status})
+    return status
   }
 
   private schedulePoll(): void {

@@ -8,12 +8,12 @@ import { readEvents } from './sse.js'
 
 interface ActiveBlock {
   index: number
-  key: string
   output: number
   part: number
   block: ContentBlock
   item: WireItem
   closed: boolean
+  summaryTail?: number
   tool?: ToolIdentity
 }
 
@@ -58,14 +58,16 @@ export async function* parseEvents(
   response?: Response,
 ): AsyncGenerator<StreamChunk> {
   const blocks: ActiveBlock[] = []
+  const byOutput = new Map<number, Map<string, ActiveBlock>>()
   const items = new Map<number, WireItem>()
   const completedReasoning = new Set<number>()
   const summaries = new Map<number, ReasoningSummary>()
   let completed = false
   const open = (output: number, kind: 'text' | 'reasoning' | 'tool-call', part = 0): [ActiveBlock, StreamChunk[]] => {
     const normalizedPart = kind === 'reasoning' ? 0 : part
-    const key = `${output}:${kind}:${normalizedPart}`
-    const existing = blocks.find(block => block.key === key)
+    const key = `${kind}:${normalizedPart}`
+    let parts = byOutput.get(output)
+    const existing = parts?.get(key)
     if (existing) return [existing, []]
     const item = items.get(output) ?? {}
     let content: ContentBlock
@@ -77,7 +79,12 @@ export async function* parseEvents(
       tool = resolveTool(identities, item.name, typeof item.namespace === 'string' ? item.namespace : undefined)
       content = { type: 'tool-call', id: ToolCallId(item.call_id), name: tool.original, arguments: '' }
     } else content = { type: kind, text: '' }
-    const block: ActiveBlock = { index: blocks.length, key, output, part: normalizedPart, block: content, item, closed: false, tool }
+    const block: ActiveBlock = { index: blocks.length, output, part: normalizedPart, block: content, item, closed: false, tool }
+    if (!parts) {
+      parts = new Map()
+      byOutput.set(output, parts)
+    }
+    parts.set(key, block)
     blocks.push(block)
     return [block, [{ type: 'block-start', index: block.index, blockType: content.type }]]
   }
@@ -88,6 +95,7 @@ export async function* parseEvents(
   }
   const flushReasoning = (beforeOutput: number): StreamChunk[] => {
     const chunks: StreamChunk[] = []
+    if (!completedReasoning.size) return chunks
     for (const index of [...completedReasoning].sort((a, b) => a - b)) {
       if (index >= beforeOutput) continue
       completedReasoning.delete(index)
@@ -119,11 +127,20 @@ export async function* parseEvents(
     const [block, start] = open(output, 'reasoning')
     chunks.push(...start)
     if (block.closed) throw new LlmError('ChatGPT 已结束的内容块收到增量。', 'SIWC_INVALID_STREAM')
+    // While parts arrive in order and the display is current, a tail delta
+    // needs neither a full summary rebuild nor a prefix comparison.
+    if (!done && index === block.summaryTail) {
+      chunks.push(delta(block, text))
+      return chunks
+    }
+    const inOrder = start.length > 0 || (block.summaryTail !== undefined && index >= block.summaryTail)
+    block.summaryTail = undefined
     const textToDisplay = summary.text
     // Revised or reordered parts replace the display when the block ends.
     if (block.block.type === 'reasoning' && textToDisplay.startsWith(block.block.text)) {
       const remaining = textToDisplay.slice(block.block.text.length)
       if (remaining) chunks.push(delta(block, remaining))
+      if (inOrder) block.summaryTail = index
     }
     return chunks
   }
@@ -148,7 +165,7 @@ export async function* parseEvents(
       for (const [part, value] of (item.content as WireItem[]).entries()) {
         if (value.type !== 'output_text' && value.type !== 'refusal') continue
         const final = value.type === 'refusal' ? value.refusal : value.text
-        const existing = blocks.find(block => block.key === `${output}:text:${part}`)
+        const existing = byOutput.get(output)?.get(`text:${part}`)
         if (!existing && (typeof final !== 'string' || final.length === 0)) continue
         chunks.push(...flushReasoning(output))
         const [block, start] = open(output, 'text', part)
@@ -161,9 +178,9 @@ export async function* parseEvents(
         }
       }
     } else if (item.type === 'reasoning') {
-      const summary = reasoningSummaryText(item)
-      const existing = blocks.find(block => block.key === `${output}:reasoning:0`)
+      const existing = byOutput.get(output)?.get('reasoning:0')
       const streamed = summaries.get(output)
+      const summary = existing?.closed || streamed ? '' : reasoningSummaryText(item)
       if (fromCompleted || existing || summary || streamed?.text) {
         completedReasoning.delete(output)
         chunks.push(...flushReasoning(output))
@@ -184,7 +201,7 @@ export async function* parseEvents(
         completedReasoning.add(output)
       }
     }
-    for (const block of blocks.filter(block => block.output === output)) {
+    for (const block of byOutput.get(output)?.values() ?? []) {
       block.item = item
       chunks.push(...close(block))
     }
@@ -223,9 +240,9 @@ export async function* parseEvents(
         }
         const kind = type === 'response.function_call_arguments.delta' ? 'tool-call'
           : 'text'
-        yield* flushReasoning(output)
+        if (completedReasoning.size) yield* flushReasoning(output)
         const [block, start] = open(output, kind, part)
-        yield* start
+        if (start.length) yield* start
         yield delta(block, event.delta as string)
       } else if (classification.category === 'reasoning-summary-done') {
         if (!classification.emitsOutput) continue
@@ -252,7 +269,7 @@ export async function* parseEvents(
         if (Array.isArray(result.output)) {
           for (const [index, item] of (result.output as WireItem[]).entries()) {
             yield* finalizeItem(index, item, true)
-            if (isEmptyMessage(item) && !blocks.some(block => block.output === index)) {
+            if (isEmptyMessage(item) && !byOutput.has(index)) {
               emptyOutputs.push({ outputIndex: index, item })
             }
           }

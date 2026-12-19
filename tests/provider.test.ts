@@ -71,6 +71,24 @@ test('request preserves current history, uses namespace tools, and rejects unsup
   await assert.rejects(buildRequest(options({ maxTokens: 100 }), context), { code: 'SIWC_UNSUPPORTED_PARAMETER' })
 })
 
+test('SSE carries partial lines and counts preceding data lines toward the event limit', async () => {
+  const response = (...parts: string[]) => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(part))
+      controller.close()
+    },
+  }))
+  const events = []
+  for await (const event of readResponseEvents(response(
+    'data: {"type":\r', '\nda', 'ta: "ok"}\r\n\r', '\ndata: [DONE]\n\ndata: {}\n\n',
+  ))) events.push(event)
+  assert.deepEqual(events, [{ type: 'ok' }, {}])
+
+  const oversized = response('data: ' + ' '.repeat(1024) + '\n', 'data: ', ' '.repeat(8 * 1024 * 1024 - 1024))
+  await assert.rejects(readResponseEvents(oversized).next(), { code: 'SIWC_INVALID_STREAM' })
+  assert.equal(oversized.body?.locked, false)
+})
+
 test('SSE preserves Chinese and emoji across byte chunks and emits usage before finish', async () => {
   const item = { type: 'message', id: 'msg_fixture', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: '中文😀' }] }
   const chunks = await collect(sse([

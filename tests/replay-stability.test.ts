@@ -39,6 +39,15 @@ test('complete native message preserves ID, phase, annotations and content group
   assert.deepEqual(await input(message), [textItem])
 })
 
+test('persisted copies of a grouped item must agree before replay restores annotations', async () => {
+  const message = JSON.parse(JSON.stringify(assistant()))
+  message.source.replayState.blocks[1].item.content[0].annotations = []
+  const projected = await input(message)
+  assert.equal(projected.length, 2)
+  assert.ok(projected.every(item => item.id === undefined))
+  assert.equal(JSON.stringify(projected).includes('url_citation'), false)
+})
+
 test('removing one block from a native message projects only the retained text', async () => {
   const original = assistant()
   const metadata = original.source.replayState as ReplayEnvelope

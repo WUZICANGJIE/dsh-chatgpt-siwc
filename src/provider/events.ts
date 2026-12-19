@@ -1,4 +1,4 @@
-import { isEmptyMessage, type WireItem } from './replay.js'
+import type { WireItem } from './replay.js'
 
 export type WireEventCategory =
   | 'delta'
@@ -26,9 +26,11 @@ export function reasoningSummaryText(item: WireItem): string {
 
 function itemHasOutput(item: WireItem | undefined): boolean {
   if (!item) return true
-  if (item.type === 'reasoning') return reasoningSummaryText(item).length > 0
+  if (item.type === 'reasoning') {
+    return Array.isArray(item.summary) && item.summary.some(part => typeof part?.text === 'string' && part.text.length > 0)
+  }
   if (item.type === 'message') {
-    if (isEmptyMessage(item) || !Array.isArray(item.content)) return false
+    if (!Array.isArray(item.content)) return false
     return (item.content as WireItem[]).some(part =>
       Boolean(part) && (
         (part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) ||

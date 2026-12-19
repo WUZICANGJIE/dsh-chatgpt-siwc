@@ -51,12 +51,17 @@ export function Settings({ controller }: { controller: SiwcController }) {
 function Accounts({ status, controller, busy, refreshing }: { status: SiwcStatus; controller: SiwcController; busy: boolean; refreshing?: boolean }) {
   const [removing, setRemoving] = useState<string>()
   const locked = busy || status.signingIn
+  const emailCounts = new Map<string, number>()
+  for (const {email} of status.accounts) {
+    if (email) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1)
+  }
   return <Section title="Account" first action={<Button size="sm" variant="ghost" disabled={busy || refreshing} onClick={() => { void controller.run('status') }}>{refreshing ? 'Refreshing…' : 'Refresh'}</Button>}>
     {status.accounts.length > 0 ? <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 16px' }}>
       {status.accounts.map((account) => {
         const current = account.id === status.activeAccountId
-        const repeatedEmail = account.email && status.accounts.filter(item => item.email === account.email).length > 1
-        const name = account.email ?? `Account ${account.id.slice(0, 8)}`
+        const {email} = account
+        const repeatedEmail = email && emailCounts.get(email)! > 1
+        const name = email ?? `Account ${account.id.slice(0, 8)}`
         return <li key={account.id} style={{ padding: '14px 0', borderBottom: border }}>
           <div style={spread}>
             <div style={{ ...row, minWidth: 0, flex: '1 1 240px', gap: 10 }}>
@@ -93,8 +98,8 @@ function Accounts({ status, controller, busy, refreshing }: { status: SiwcStatus
 
 function Models({ status, controller, busy, loading, error }: { status: SiwcStatus; controller: SiwcController; busy: boolean; loading?: boolean; error?: string }) {
   const [selectedModel, setSelectedModel] = useState('')
-  const modelId = status.models.some(model => model.id === selectedModel) ? selectedModel : status.models[0]?.id ?? ''
-  const model = status.models.find(model => model.id === modelId)
+  const model = status.models.find(model => model.id === selectedModel) ?? status.models[0]
+  const modelId = model?.id ?? ''
   return <Section title="Models" action={<Button size="sm" variant="ghost" disabled={busy || loading || !status.planEnabled} onClick={() => { void controller.run('refreshModels') }}>{loading ? 'Refreshing…' : 'Refresh models'}</Button>}>
     {error && <p role="status" style={hint}>{error}</p>}
     <p style={hint}>{status.models.length ? 'Choose a model in the composer.' : 'No models available. Try refreshing the list.'}</p>
@@ -107,7 +112,7 @@ function Models({ status, controller, busy, loading, error }: { status: SiwcStat
       <select id="dsh-siwc-model" value={modelId} disabled={busy || !status.models.length} onChange={event => { setSelectedModel(event.target.value) }}
         style={{ color: 'inherit', background: 'var(--dsw-alias-bg-base, transparent)', border, borderRadius: 6, padding: '6px 10px', font: 'inherit', flex: '1 1 220px', minWidth: 0, maxWidth: '100%' }}>
         {!status.models.length && <option value="">Refresh models first</option>}
-        {status.models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
+        {status.models.map(({id, name}) => <option key={id} value={id}>{name}</option>)}
       </select>
     </div>
     {model && status.activeAccountId && <ContextWindow

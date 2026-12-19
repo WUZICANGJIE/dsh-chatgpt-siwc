@@ -86,20 +86,21 @@ function resolveToolSet(options: GenerateOptions, enhancements?: RequestEnhancem
       const projectedUpdates = projectToolUpdates(options.messages, activeTools, 'addition-only', history)
       const baselineSchemas = (projectedUpdates.tools ?? []).filter(tool => !tool.deferLoading)
       const baselineProjected = projectTools(baselineSchemas)
-      const allByName = new Map<string, ToolSchema>()
+      const allNames = new Set<string>()
       for (const schema of [
         ...history.tools,
         ...history.updates.flatMap(update => update.additions),
         ...(projectedUpdates.tools ?? []),
         ...(options.tools ?? []),
       ]) {
-        if (!allByName.has(schema.name)) allByName.set(schema.name, schema)
+        allNames.add(schema.name)
       }
-      const allProjected = projectTools([...allByName.values()])
       return {
         messages: projectedUpdates.messages,
         tools: baselineProjected.tools,
-        identities: allProjected.identities,
+        // Only baseline tools need wire schemas. The union is for resolving calls.
+        identities: allNames.size === baselineProjected.identities.length
+          ? baselineProjected.identities : [...allNames].sort().map(toolIdentity),
         useToolAdditions: true,
       }
     }
@@ -144,13 +145,7 @@ export async function buildRequest(
   let nativeBlocks = 0
   let degradedBlocks = 0
   const reasonSet = new Set<ReplayDiagnosticReason>()
-  const firstRecordedEffort = messages.reduce<string | undefined>(
-    (found, msg) => found ?? (msg.role === 'assistant' ? assistantReasoningEffort(msg, context) : undefined),
-    undefined,
-  )
-  const baselineEffort = enhancements?.configurationUpdate
-    ? (enhancements.initialReasoningEffort ?? firstRecordedEffort ?? options.reasoningEffort)
-    : undefined
+  let baselineEffort = enhancements?.initialReasoningEffort
   let activeEffort = baselineEffort
 
   for (const message of messages) {
@@ -159,10 +154,14 @@ export async function buildRequest(
       throw new LlmError('ChatGPT SIWC 图片仅支持用户消息和工具结果。', 'UNSUPPORTED_CONTENT')
     }
     if (message.role === 'assistant') {
-      const turnEffort = assistantReasoningEffort(message, context)
-      if (enhancements?.configurationUpdate && turnEffort && activeEffort && turnEffort !== activeEffort) {
-        input.push({ type: 'configuration_update', reasoning: { effort: turnEffort } })
-        activeEffort = turnEffort
+      if (enhancements?.configurationUpdate) {
+        const turnEffort = assistantReasoningEffort(message, context)
+        baselineEffort ??= turnEffort
+        activeEffort ??= turnEffort
+        if (turnEffort && activeEffort && turnEffort !== activeEffort) {
+          input.push({ type: 'configuration_update', reasoning: { effort: turnEffort } })
+          activeEffort = turnEffort
+        }
       }
       const { replay, native, slotMeta, trustedOrder, reordered, reasons } = analyzeAssistantReplay(message, context)
       totalBlocks += message.content.length

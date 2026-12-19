@@ -172,7 +172,6 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
   let lastEventSequence: number | undefined
   let closeCode: number | undefined
   let disconnectCause: DisconnectCause | undefined
-  let timer: ReturnType<typeof setTimeout>
   const notify = () => { wake?.(); wake = undefined }
   const buildInterrupt = (fallback: DisconnectCause = 'remote-closed') => new SocketInterrupted({
     cause: disconnectCause ?? fallback,
@@ -199,10 +198,9 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
     fail('remote-closed')
   }
   const cancel = () => stop(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
-  const arm = () => { clearTimeout(timer); timer = setTimeout(() => fail('timeout'), timeoutMs); timer.unref() }
   const message = (raw: WebSocket.RawData) => {
     if (fatal) return
-    arm()
+    timer.refresh()
     const text = raw.toString()
     queuedBytes += Buffer.byteLength(text)
     if (queuedBytes > 16 * 1024 * 1024) { stop(new LlmError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true); return }
@@ -217,7 +215,7 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
   socket.on('error', socketError)
   socket.on('close', socketClose)
   signal?.addEventListener('abort', cancel, {once: true})
-  arm()
+  const timer = setTimeout(() => fail('timeout'), timeoutMs).unref()
   try {
     signal?.throwIfAborted()
     if (socket.readyState !== WebSocket.OPEN) throw buildInterrupt('remote-closed')
@@ -239,7 +237,7 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
       if (classifyWireEvent(event).terminal) return
     }
   } finally {
-    clearTimeout(timer!)
+    clearTimeout(timer)
     signal?.removeEventListener('abort', cancel)
     socket.off('message', message)
     socket.off('error', socketError)
