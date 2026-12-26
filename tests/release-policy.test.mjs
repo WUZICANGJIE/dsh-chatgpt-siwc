@@ -56,6 +56,25 @@ test('package allowlist accepts runtime outputs and rejects private files and so
   }
 })
 
+test('agent instructions are scanned as repository docs but never shipped', async t => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { basename, join } = await import('node:path')
+  const dir = await mkdtemp(new URL('./policy-', import.meta.url))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = `tests/${basename(dir)}/AGENTS.md`
+  const file = join(dir, 'AGENTS.md')
+  await writeFile(file, '# Project notes\n')
+  assert.doesNotThrow(() => inspectFiles(['AGENTS.md', path]))
+  assert.throws(() => validatePackagePaths([...runtimeFiles, path]), /allowlist/)
+  const canary = 'npm_' + 'x'.repeat(36)
+  await writeFile(file, canary)
+  assert.throws(() => inspectFiles([path]), error => {
+    assert.match(error.message, /access token/)
+    assert.ok(!error.message.includes(canary))
+    return true
+  })
+})
+
 test('repository audit rejects private data paths before reading their contents', () => {
   for (const path of ['.env', '.npmrc', '.dsh/config.yml', '.release/private.js',
     'chatgpt-siwc-baselines.json', 'chatgpt-siwc-codex-quota/auth.json',
