@@ -18,7 +18,7 @@ dsh plugin --profile web add --ignore-scripts @wuzicangjie/dsh-chatgpt-siwc
 
 ## 开始使用
 
-1. 在运行 DSH 的电脑上，打开 **插件 → ChatGPT 连接器 → 设置**，点 **Continue with ChatGPT**。
+1. 在运行 DSH 的电脑上，打开 **插件 → ChatGPT 连接器 → 设置**，点 **使用 ChatGPT 登录**。
 2. 在系统浏览器完成授权，回到 DSH。打开输入框下方的模型列表，选择 ChatGPT 提供的模型。
 
 ## 登录后会发送什么？

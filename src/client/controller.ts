@@ -1,3 +1,4 @@
+import { settingsError, transportError, type SettingsError } from './errors.js'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SiwcStatus, ContextWindowSetting } from '../api/types.js'
 
@@ -15,13 +16,19 @@ export interface RemoteFace {
   setBackgroundAllowed(allowed: boolean): Promise<RemoteResult<SiwcStatus>>
 }
 
+export type ClientStatus = Omit<SiwcStatus, 'error'> & {error?: SettingsError}
+
+function clientStatus(status: SiwcStatus): ClientStatus {
+  return {...status, error: status.error === undefined ? undefined : settingsError(status.error)}
+}
+
 export interface ClientSnapshot {
-  status?: SiwcStatus
+  status?: ClientStatus
   pending?: string
   statusPending?: boolean
   modelsPending?: boolean
-  modelsError?: string
-  error?: string
+  modelsError?: SettingsError
+  error?: SettingsError
 }
 
 type ReadAction = 'status' | 'refreshModels'
@@ -58,10 +65,10 @@ export class SiwcController {
       if (this.disposed) return
       if (result.ok) {
         this.modelsRevision++
-        this.update({...this.snapshot, status: result.value, pending: undefined})
-      } else this.update({...this.snapshot, pending: undefined, error: result.error.message})
-    } catch {
-      if (!this.disposed) this.update({...this.snapshot, pending: undefined, error: '连接 DSH 服务失败，请重试。'})
+        this.update({...this.snapshot, status: clientStatus(result.value), pending: undefined})
+      } else this.update({...this.snapshot, pending: undefined, error: settingsError(result.error.message)})
+    } catch (error) {
+      if (!this.disposed) this.update({...this.snapshot, pending: undefined, error: transportError(error)})
     }
     this.schedulePoll()
   }
@@ -77,11 +84,11 @@ export class SiwcController {
       try {
         const result = await this.invoke(action)
         if (this.disposed || generation !== this.mutationGeneration) return
-        if (result.ok) settled.status = this.mergeRead(action, result.value, revision)
-        else settled[errorField[action]] = result.error.message
-      } catch {
+        if (result.ok) settled.status = this.mergeRead(action, clientStatus(result.value), revision)
+        else settled[errorField[action]] = settingsError(result.error.message)
+      } catch (error) {
         if (!this.disposed && generation === this.mutationGeneration) {
-          settled[errorField[action]] = '连接 DSH 服务失败，请重试。'
+          settled[errorField[action]] = transportError(error)
         }
       } finally {
         this.reads.delete(action)
@@ -96,7 +103,7 @@ export class SiwcController {
     return task
   }
 
-  private mergeRead(action: ReadAction, result: SiwcStatus, revision: number): SiwcStatus {
+  private mergeRead(action: ReadAction, result: ClientStatus, revision: number): ClientStatus {
     let status = result
     const current = this.snapshot.status
     const sameAccount = current && current.activeAccountId === result.activeAccountId && current.authenticated === result.authenticated

@@ -31,7 +31,7 @@ test('each read publishes its result or error together with the end of its pendi
     [true, undefined, undefined, undefined],
     [false, undefined, 'fixture-a', undefined],
     [false, true, 'fixture-a', undefined],
-    [false, false, 'fixture-a', '连接 DSH 服务失败，请重试。'],
+    [false, false, 'fixture-a', {zh: '连接 DSH 服务失败，请重试。', en: 'Could not connect to DSH. Try again.'}],
   ])
 })
 
@@ -102,13 +102,13 @@ test('read errors remain local and a failed mutation still rejects preceding rea
   await controller.run('status')
   const reading = controller.run('status')
   await controller.run('refreshModels')
-  assert.equal(controller.getSnapshot().modelsError, '连接 DSH 服务失败，请重试。')
+  assert.deepEqual(controller.getSnapshot().modelsError, {zh: '连接 DSH 服务失败，请重试。', en: 'Could not connect to DSH. Try again.'})
   assert.equal(controller.getSnapshot().error, undefined)
   await controller.run('setBackgroundAllowed', false)
   pending.resolve(value({...initial, allowBackground: false}))
   await reading
   assert.equal(controller.getSnapshot().status?.allowBackground, true)
-  assert.equal(controller.getSnapshot().error, 'Fixture mutation failure')
+  assert.deepEqual(controller.getSnapshot().error, {zh: '操作失败，请重试。', en: 'The operation failed. Try again.'})
 })
 
 test('external account changes reject the former account model reads', async t => {

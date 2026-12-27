@@ -4,7 +4,7 @@
 
 Use this community plugin to sign in to ChatGPT in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web and choose a model available on your plan. You don’t need an OpenAI API key or the Codex CLI.
 
-![The ChatGPT Connector sign-in screen before authorization](images/overview.png)
+![The ChatGPT Connector sign-in screen before authorization](images/overview.en.png)
 
 ## Install
 
