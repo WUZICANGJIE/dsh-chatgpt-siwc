@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { buildSync } from 'esbuild'
+import { createElement } from 'react'
 import { act, create } from 'react-test-renderer'
 import { settingsError } from '../src/client/errors.ts'
 
@@ -16,7 +17,13 @@ const module = {exports: {}}
 vm.runInNewContext(bundle.outputFiles[0].text, {
   module, setTimeout, clearTimeout,
   require: name => name === '@deepseek-ai/dsh-client-ui-primitives'
-    ? {Button: 'button', Switch: 'switch', Tag: 'tag'} : require(name),
+    ? {
+        Button: 'button', Input: 'dsh-input', Switch: 'switch', Tag: 'tag',
+        IconSettingsOutlineRegular: 'settings-icon',
+        IconChevronDownOutlineRegular: 'model-chevron',
+        IconContextInjectionOutlineRegular: 'context-icon',
+        DisclosureRow: props => createElement('disclosure', props, props.title, props.open && props.children),
+      } : require(name),
 })
 
 const signedOut = {authenticated: false, signingIn: false, planEnabled: false, availability: 'ready',
@@ -99,6 +106,7 @@ test('account badges, actions and an open sign-out confirmation switch in place'
   const ui = await mount(t, connected)
   includes(ui, '账号 active-a', '当前使用', '切换', '重新连接', '退出登录', '需要登录', '重新登录', '添加账号',
     'same@example.com', 'second-a', 'signed-o')
+  assert.equal(ui.byType('tag').find(node => node.children[0] === '需要登录')?.props.tone, 'warning')
   click(ui, '退出登录')
   assert.equal(ui.byType('div').find(node => node.props.role === 'group').props['aria-label'], '确认退出登录')
   includes(ui, '要在这台设备上退出此账号吗？', '取消')
@@ -138,8 +146,80 @@ test('loading and refreshing messages change while reads are pending', async t =
   includes(ui, 'Refreshing…')
 })
 
+function toggle(ui, title) {
+  const row = ui.byType('disclosure').find(node => node.props.title === title)
+  assert.ok(row?.props.expandable && row.props.expandOnRowClick, title)
+  act(() => row.props.onToggle())
+}
+
+function modelSelect(ui) {
+  // DSH Menu commits the first focused item on Tab, even when another model is selected.
+  const select = ui.byType('select')[0]
+  assert.equal(select?.props.id, 'dsh-siwc-model')
+  return select.props
+}
+
+test('native model selection and its draft survive collapse and locale changes but reset on account switch', async t => {
+  const models = [...connected.models, {id: 'other', name: 'Other', contextWindowOverride: 8192}]
+  const ui = await mount(t, {...connected, models}, {
+    async switchAccount(activeAccountId) { return ok({...connected, models, activeAccountId}) },
+  })
+  toggle(ui, '上下文窗口')
+  const input = () => ui.byType('dsh-input')[0].props
+  const label = () => ui.byType('label').find(node => node.props.htmlFor === modelSelect(ui).id)?.children[0]
+  assert.equal(modelSelect(ui).value, 'sample')
+  assert.equal(ui.byType('div')[0].props.lang, 'zh')
+  assert.equal(label(), '模型')
+  assert.deepEqual(ui.byType('model-chevron').map(icon => icon.props.size), [16])
+  assert.deepEqual(ui.byType('option').map(node => [node.props.value, node.children[0]]), [['sample', 'Sample'], ['other', 'Other']])
+  act(() => modelSelect(ui).onChange({target: {value: 'other'}}))
+  assert.equal(input().value, '8192')
+  act(() => input().onChange({target: {value: '1234'}}))
+  toggle(ui, '上下文窗口')
+  assert.equal(ui.byType('select').length, 0)
+  assert.equal(ui.byType('model-chevron').length, 0)
+  await ui.change('en')
+  toggle(ui, 'Context window')
+  assert.equal(ui.byType('div')[0].props.lang, 'en')
+  assert.equal(label(), 'Model')
+  assert.equal(modelSelect(ui).value, 'other')
+  assert.equal(input().value, '1234')
+  await act(async () => click(ui, 'Switch'))
+  assert.equal(ui.byType('select').length, 0)
+  toggle(ui, 'Context window')
+  assert.equal(modelSelect(ui).value, 'sample')
+  assert.equal(input().value, '')
+})
+
+test('advanced permissions only change on explicit switch and lock the editor during a write', async t => {
+  let finish
+  const writes = []
+  const ui = await mount(t, connected, {
+    setBackgroundAllowed(allowed) {
+      writes.push(allowed)
+      return new Promise(resolve => { finish = () => resolve(ok({...connected, allowBackground: allowed})) })
+    },
+  })
+  assert.equal(ui.byType('switch').length, 0)
+  toggle(ui, '高级设置')
+  toggle(ui, '上下文窗口')
+  assert.deepEqual(writes, [])
+  act(() => ui.byType('switch')[0].props.onChange(false))
+  assert.equal(modelSelect(ui).disabled, true)
+  assert.equal(ui.byType('dsh-input')[0].props.disabled, true)
+  assert.equal(ui.byType('switch')[0].props.disabled, true)
+  toggle(ui, '高级设置')
+  await act(async () => finish())
+  toggle(ui, '高级设置')
+  assert.equal(modelSelect(ui).disabled, false)
+  assert.equal(ui.byType('switch')[0].props.checked, false)
+  assert.deepEqual(writes, [false])
+})
+
 test('models, availability and advanced switch labels follow DSH without changing model names', async t => {
   const ui = await mount(t, {...connected, availability: 'usage-limited'})
+  toggle(ui, '上下文窗口')
+  toggle(ui, '高级设置')
   const labels = () => [ui.byType('section')[1].props['aria-label'], ui.byType('label')[0].children[0],
     ui.byType('switch')[0].props.label, ui.byType('option')[0].children[0]]
   assert.deepEqual(labels(), ['模型', '模型', '允许使用 ChatGPT 订阅在对话外发起请求', 'Sample'])
@@ -151,6 +231,7 @@ test('models, availability and advanced switch labels follow DSH without changin
     'Context window', 'Advanced', 'Allow requests outside conversations', 'For example, automatic tool reviews.')
   const empty = {...connected, models: [], availability: 'unavailable'}
   const offline = await mount(t, empty, {refreshModels: async () => ok(empty)})
+  assert.deepEqual(offline.byType('disclosure').map(row => row.props.title), ['高级设置'])
   includes(offline, '暂无可用模型，请刷新列表。', '连接不可用，请刷新模型后重试。')
   await offline.change('en')
   includes(offline, 'No models available. Try refreshing the list.', 'Connection unavailable. Refresh models to retry.')
@@ -161,8 +242,18 @@ test('context details and validation switch without losing the model, draft or s
     {id: 'other', name: 'Other', contextWindow: 8192, contextWindowOverride: 8192,
       defaultContextWindow: 4096, maxContextWindow: 16384}]}
   const writes = []
-  const ui = await mount(t, status, {async setContextWindow(value) { writes.push({...value}); return ok(status) }})
-  const input = () => ui.byType('input')[0].props
+  const ui = await mount(t, status, {async setContextWindow(value) {
+    writes.push({...value})
+    const models = status.models.map(model => model.id === value.modelId
+      ? {...model, contextWindowOverride: value.contextWindow ?? undefined} : model)
+    return ok({...status, models})
+  }})
+  toggle(ui, '上下文窗口')
+  const input = () => ui.byType('dsh-input')[0]?.props
+  assert.equal(input()?.id, 'dsh-siwc-context-window')
+  assert.equal(input().type, 'text')
+  assert.equal(input().inputMode, 'numeric')
+  assert.equal(input()['aria-describedby'], 'dsh-siwc-context-details')
   const type = value => act(() => input().onChange({target: {value}}))
   assert.equal(input().placeholder, '服务器默认值')
   includes(ui, '上下文窗口（Token）', '保存', '重置', '当前：未知 · 默认：未知 · 上限：未知',
@@ -171,15 +262,20 @@ test('context details and validation switch without losing the model, draft or s
   assert.equal(input().placeholder, 'Server default')
   includes(ui, 'Context window (tokens)', 'Save', 'Reset', 'Current: Unknown · Default: Unknown · Max: Unknown',
     'Applies to future requests and automatic compaction. The server determines the actual limit.')
-  act(() => ui.byType('select')[0].props.onChange({target: {value: 'other'}}))
+  act(() => modelSelect(ui).onChange({target: {value: 'other'}}))
   assert.equal(input().placeholder, '4096')
   includes(ui, 'Current: 8,192 · Default: 4,096 · Max: 16,384')
   type('16385')
   includes(ui, 'Enter at most 16,384 tokens.')
+  const alert = ui.byType('p').find(node => node.props.role === 'alert')
+  assert.ok(alert.props.id && input()['aria-describedby'].split(' ').includes(alert.props.id))
+  toggle(ui, 'Context window')
+  assert.equal(ui.byType('select').length, 0)
   await ui.change('zh')
+  toggle(ui, '上下文窗口')
   assert.equal(input().value, '16385')
   assert.equal(input()['aria-invalid'], true)
-  assert.equal(ui.byType('select')[0].props.value, 'other')
+  assert.equal(modelSelect(ui).value, 'other')
   includes(ui, '当前：8,192 · 默认：4,096 · 上限：16,384', '最多可设为 16,384 个 Token。')
   for (const invalid of ['0', '1.5', '-1', '9007199254740992']) {
     type(invalid)
@@ -191,8 +287,13 @@ test('context details and validation switch without losing the model, draft or s
   type('16384')
   assert.equal(input()['aria-invalid'], false)
   await act(async () => click(ui, 'Save'))
+  assert.equal(input().value, '16384')
+  assert.equal(ui.byType('button').find(button => button.children[0] === 'Save').props.disabled, true)
   await ui.change('zh')
   await act(async () => click(ui, '重置'))
+  assert.equal(input().value, '')
+  assert.equal(input().placeholder, '4096')
+  assert.equal(ui.byType('button').find(button => button.children[0] === '重置').props.disabled, true)
   assert.deepEqual(writes, [16384, null].map(contextWindow => ({accountId: 'active-account', modelId: 'other', contextWindow})))
 })
 
@@ -231,11 +332,15 @@ test('initial transport failure and retry use the active language', async t => {
     if (!recover) throw new Error('PRIVATE_CANARY')
     return ok(signedOut)
   }})
+  const language = () => ui.byType('div')[0].props.lang
+  assert.equal(language(), 'zh')
   assert.equal(ui.text(), '连接 DSH 服务失败，请重试。 重试')
   await ui.change('en')
+  assert.equal(language(), 'en')
   assert.equal(ui.text(), 'Could not connect to DSH. Try again. Retry')
   recover = true
   await act(async () => click(ui, 'Retry'))
+  assert.equal(language(), 'en')
   includes(ui, 'Continue with ChatGPT')
 })
 

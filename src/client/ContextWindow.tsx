@@ -1,11 +1,10 @@
 import { useState, type CSSProperties } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SiwcStatus } from '../api/types.js'
 import type { Copy } from './locale.js'
 import type { SiwcController } from './controller.js'
 
-const hint: CSSProperties = {margin: 0, fontSize: 12, lineHeight: 1.6, color: 'var(--dsw-alias-text-secondary)'}
-const row: CSSProperties = {display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8}
+const hint: CSSProperties = {margin: 0, fontSize: 12, lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)'}
 
 export function ContextWindow({copy, accountId, model, controller, busy}: {
   copy: Copy
@@ -25,21 +24,22 @@ export function ContextWindow({copy, accountId, model, controller, busy}: {
   const save = (contextWindow: number | null) => {
     void controller.run('setContextWindow', {accountId, modelId: model.id, contextWindow})
   }
-  return <div style={{display: 'grid', gap: 10, margin: '16px 0'}}>
+  return <div className="siwc-field">
     <label htmlFor="dsh-siwc-context-window">{copy.contextLabel}</label>
-    <div style={row}>
-      <input id="dsh-siwc-context-window" type="text" inputMode="numeric" value={value}
+    <div className="siwc-columns" style={{rowGap: 12}}>
+      <Input className="siwc-input" style={{paddingInline: 0}} id="dsh-siwc-context-window" type="text" inputMode="numeric" value={value}
         placeholder={model.defaultContextWindow?.toString() ?? copy.serverDefault}
-        disabled={busy} aria-invalid={invalid} aria-describedby="dsh-siwc-context-details"
-        onChange={event => { setValue(event.target.value) }}
-        style={{color: 'inherit', background: 'var(--dsw-alias-bg-base, transparent)',
-          border: '1px solid var(--dsw-alias-border-default, color-mix(in srgb, currentColor 14%, transparent))',
-          borderRadius: 6, padding: '6px 10px', font: 'inherit', flex: '1 1 200px', minWidth: 0}} />
-      <Button size="sm" variant="outline" disabled={busy || !changed || invalid} onClick={() => { save(number) }}>{copy.save}</Button>
-      <Button size="sm" variant="ghost" disabled={busy || model.contextWindowOverride === undefined}
-        onClick={() => { save(null) }}>{copy.reset}</Button>
+        disabled={busy} aria-invalid={invalid}
+        aria-describedby={invalid ? 'dsh-siwc-context-error dsh-siwc-context-details' : 'dsh-siwc-context-details'}
+        onChange={event => { setValue(event.target.value) }} />
+      <div className="siwc-edit-actions">
+        <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={busy || !changed || invalid}
+          onClick={() => { save(number) }}>{copy.save}</Button>
+        <Button className="siwc-action" size="sm" variant="ghost" disabled={busy || model.contextWindowOverride === undefined}
+          onClick={() => { save(null) }}>{copy.reset}</Button>
+      </div>
     </div>
-    {invalid && <p role="alert" style={hint}>{aboveMaximum
+    {invalid && <p id="dsh-siwc-context-error" role="alert" style={{...hint, color: 'var(--dsw-alias-state-error-primary)'}}>{aboveMaximum
       ? copy.tooLarge(tokens(model.maxContextWindow))
       : copy.positive}</p>}
     <div id="dsh-siwc-context-details" style={{display: 'grid', gap: 4}}>
