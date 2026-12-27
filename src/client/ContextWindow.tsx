@@ -35,7 +35,7 @@ export function ContextWindow({copy, accountId, model, controller, busy}: {
       <div className="siwc-edit-actions">
         <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={busy || !changed || invalid}
           onClick={() => { save(number) }}>{copy.save}</Button>
-        <Button className="siwc-action" size="sm" variant="ghost" disabled={busy || model.contextWindowOverride === undefined}
+        <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={busy || model.contextWindowOverride === undefined}
           onClick={() => { save(null) }}>{copy.reset}</Button>
       </div>
     </div>

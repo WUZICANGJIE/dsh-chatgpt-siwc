@@ -19,6 +19,8 @@ vm.runInNewContext(bundle.outputFiles[0].text, {
   require: name => name === '@deepseek-ai/dsh-client-ui-primitives'
     ? {
         Button: 'button', Input: 'dsh-input', Switch: 'switch', Tag: 'tag',
+        Menu: ({anchor, open, children, ...props}) => createElement('dsh-menu', {...props, open}, anchor, open && children),
+        IconCheckOutlineRegular: 'model-check',
         IconSettingsOutlineRegular: 'settings-icon',
         IconChevronDownOutlineRegular: 'model-chevron',
         IconContextInjectionOutlineRegular: 'context-icon',
@@ -30,7 +32,7 @@ const signedOut = {authenticated: false, signingIn: false, planEnabled: false, a
   accounts: [], models: [], allowBackground: true}
 const ok = value => ({ok: true, value})
 
-async function mount(t, status, remote = {}, active = 'zh') {
+async function mount(t, status, remote = {}, active = 'zh', createNodeMock) {
   const listeners = new Set()
   const locale = {
     active,
@@ -51,7 +53,7 @@ async function mount(t, status, remote = {}, active = 'zh') {
   }
   await module.exports.apply(ctx)
   const element = component()
-  await act(async () => { tree = create(element) })
+  await act(async () => { tree = create(element, {createNodeMock}) })
   t.after(() => {
     act(() => tree.unmount())
     cleanups.forEach(fn => fn())
@@ -139,7 +141,11 @@ test('loading and refreshing messages change while reads are pending', async t =
   let refresh
   act(() => { refresh = ui.controller.run('status') })
   includes(ui, '正在刷新…')
+  toggle(ui, '上下文窗口')
+  openModels(ui)
   click(ui, '刷新模型')
+  assert.equal(modelSelect(ui).disabled, true)
+  assert.equal(modelSelect(ui)['aria-expanded'], false)
   assert.equal(ui.byType('button').filter(button => button.children[0] === '正在刷新…').length, 2)
   await act(async () => refresh)
   await ui.change('en')
@@ -152,14 +158,142 @@ function toggle(ui, title) {
   act(() => row.props.onToggle())
 }
 
-function modelSelect(ui) {
-  // DSH Menu commits the first focused item on Tab, even when another model is selected.
-  const select = ui.byType('select')[0]
-  assert.equal(select?.props.id, 'dsh-siwc-model')
-  return select.props
+function modelTrigger(ui) {
+  return ui.byType('button').find(node => node.props.id === 'dsh-siwc-model')
 }
 
-test('native model selection and its draft survive collapse and locale changes but reset on account switch', async t => {
+function modelSelect(ui) {
+  const trigger = modelTrigger(ui)
+  assert.equal(trigger?.props['aria-haspopup'], 'menu')
+  assert.equal(trigger.props.type, 'button')
+  return trigger.props
+}
+
+function openModels(ui) {
+  const trigger = modelSelect(ui)
+  assert.equal(trigger['aria-expanded'], false)
+  assert.equal(trigger.disabled, false)
+  act(() => trigger.onClick())
+  assert.equal(modelSelect(ui)['aria-expanded'], true)
+  const menu = ui.byType('dsh-menu')[0]
+  assert.ok(menu.props.portal && !menu.props.autoFocus)
+  return menu.findAllByProps({role: 'menuitemradio'}).map(node => node.props)
+}
+
+function modelButtons() {
+  const doc = {body: {}, activeElement: null}
+  const buttons = new Map()
+  const revealed = []
+  function createNodeMock({props}) {
+    if (props.role !== 'menuitemradio') return null
+    const id = props.value
+    if (!buttons.has(id)) {
+      const button = {
+        value: id, ownerDocument: doc,
+        focus() { doc.activeElement = this },
+        scrollIntoView() { revealed.push(id) },
+      }
+      buttons.set(id, button)
+      if (props.autoFocus) button.focus()
+    }
+    return buttons.get(id)
+  }
+  return {doc, buttons, revealed, createNodeMock}
+}
+
+test('account status replacing the focused option returns focus to the selected model without committing', async t => {
+  const [first] = connected.models
+  const other = {id: 'other', name: 'Other', contextWindowOverride: 8192}
+  const status = {...connected, models: [first, other]}
+  const {doc, createNodeMock} = modelButtons()
+  let reply
+  const ui = await mount(t, status, {status: () => reply ?? ok(status)}, 'zh', element => {
+    // Removing the old button during reconciliation leaves browser focus on body.
+    if (element.props.value === 'replacement') doc.activeElement = doc.body
+    return createNodeMock(element)
+  })
+  toggle(ui, '上下文窗口')
+  const [, second] = openModels(ui)
+  act(() => second.onClick())
+  const input = () => ui.byType('dsh-input')[0].props
+  act(() => input().onChange({target: {value: '12879'}}))
+  let refresh, resolve
+  reply = new Promise(done => { resolve = done })
+  act(() => { refresh = ui.controller.run('status') })
+  const [, selected] = openModels(ui)
+  assert.equal(doc.activeElement?.value, other.id)
+  act(() => selected.onKeyDown({key: 'ArrowUp', nativeEvent: {}, preventDefault() {}, stopPropagation() {}}))
+  assert.equal(doc.activeElement?.value, first.id)
+  await act(async () => {
+    resolve(ok({...status, models: [{id: 'replacement', name: 'New'}, other]}))
+    await refresh
+  })
+  assert.equal(doc.activeElement?.value, other.id)
+  assert.equal(modelSelect(ui)['aria-expanded'], true)
+  assert.equal(modelSelect(ui).value, other.id)
+  assert.equal(input().value, '12879')
+})
+
+test('account status keeps a reordered focused model visible without taking focus from outside', async t => {
+  const [first] = connected.models
+  const other = {id: 'other', name: 'Other'}
+  const status = {...connected, models: [first, other]}
+  const {doc, buttons, revealed, createNodeMock} = modelButtons()
+  const ui = await mount(t, status, {}, 'zh', createNodeMock)
+  toggle(ui, '上下文窗口')
+  openModels(ui)
+  buttons.get(other.id).focus()
+  await act(async () => { await ui.controller.run('status') })
+  assert.equal(doc.activeElement?.value, other.id)
+  assert.deepEqual(revealed, [])
+  status.models = [first, {id: 'new', name: 'New'}, other]
+  await act(async () => { await ui.controller.run('status') })
+  assert.deepEqual(revealed, [other.id])
+  assert.equal(doc.activeElement?.value, other.id)
+  assert.equal(modelSelect(ui).value, first.id)
+  doc.activeElement = {value: 'outside'}
+  status.models = [{id: 'replacement', name: 'New'}]
+  await act(async () => { await ui.controller.run('status') })
+  assert.equal(doc.activeElement?.value, 'outside')
+  assert.deepEqual(revealed, [other.id])
+})
+
+test('model menu cancels without changing the draft, including Tab from a different row', async t => {
+  const models = [...connected.models, {id: 'other', name: 'Other'}]
+  const {doc, createNodeMock} = modelButtons()
+  const ui = await mount(t, {...connected, models}, {}, 'zh', createNodeMock)
+  toggle(ui, '上下文窗口')
+  const input = () => ui.byType('dsh-input')[0].props
+  act(() => input().onChange({target: {value: '12345'}}))
+  for (const shiftKey of [true, false]) {
+    const rows = openModels(ui)
+    assert.deepEqual(rows.map(row => [row.type, row.tabIndex, row['aria-checked']]),
+      [['button', -1, true], ['button', -1, false]])
+    assert.equal(doc.activeElement?.value, 'sample')
+    assert.deepEqual(ui.byType('model-check').map(node => node.props.size), [14])
+    let stopped = false
+    act(() => rows[1].onKeyDown({key: 'Tab', shiftKey, nativeEvent: {}, stopPropagation() { stopped = true }}))
+    assert.ok(stopped)
+    assert.equal(modelSelect(ui)['aria-expanded'], false)
+    assert.equal(modelSelect(ui).value, 'sample')
+    assert.equal(input().value, '12345')
+  }
+  openModels(ui)
+  await ui.change('en')
+  assert.equal(ui.byType('div').find(node => node.props.role === 'group').props['aria-label'], 'Model')
+  act(() => ui.byType('dsh-menu')[0].props.onClose())
+  const [current] = openModels(ui)
+  act(() => current.onClick())
+  assert.equal(modelSelect(ui)['aria-expanded'], false)
+  assert.equal(input().value, '12345')
+  openModels(ui)
+  toggle(ui, 'Context window')
+  toggle(ui, 'Context window')
+  assert.equal(modelSelect(ui)['aria-expanded'], false)
+  assert.equal(input().value, '12345')
+})
+
+test('model selection and its draft survive collapse and locale changes but reset on account switch', async t => {
   const models = [...connected.models, {id: 'other', name: 'Other', contextWindowOverride: 8192}]
   const ui = await mount(t, {...connected, models}, {
     async switchAccount(activeAccountId) { return ok({...connected, models, activeAccountId}) },
@@ -171,21 +305,24 @@ test('native model selection and its draft survive collapse and locale changes b
   assert.equal(ui.byType('div')[0].props.lang, 'zh')
   assert.equal(label(), '模型')
   assert.deepEqual(ui.byType('model-chevron').map(icon => icon.props.size), [16])
-  assert.deepEqual(ui.byType('option').map(node => [node.props.value, node.children[0]]), [['sample', 'Sample'], ['other', 'Other']])
-  act(() => modelSelect(ui).onChange({target: {value: 'other'}}))
+  assert.equal(modelSelect(ui)['aria-label'], '模型: Sample')
+  const rows = openModels(ui)
+  assert.deepEqual(rows.map(row => [row.value, row['aria-label']]), [['sample', 'Sample'], ['other', 'Other']])
+  act(() => rows[1].onClick())
   assert.equal(input().value, '8192')
   act(() => input().onChange({target: {value: '1234'}}))
   toggle(ui, '上下文窗口')
-  assert.equal(ui.byType('select').length, 0)
+  assert.equal(ui.byType('dsh-menu').length, 0)
   assert.equal(ui.byType('model-chevron').length, 0)
   await ui.change('en')
   toggle(ui, 'Context window')
   assert.equal(ui.byType('div')[0].props.lang, 'en')
   assert.equal(label(), 'Model')
+  assert.equal(modelSelect(ui)['aria-label'], 'Model: Other')
   assert.equal(modelSelect(ui).value, 'other')
   assert.equal(input().value, '1234')
   await act(async () => click(ui, 'Switch'))
-  assert.equal(ui.byType('select').length, 0)
+  assert.equal(ui.byType('dsh-menu').length, 0)
   toggle(ui, 'Context window')
   assert.equal(modelSelect(ui).value, 'sample')
   assert.equal(input().value, '')
@@ -204,7 +341,10 @@ test('advanced permissions only change on explicit switch and lock the editor du
   toggle(ui, '高级设置')
   toggle(ui, '上下文窗口')
   assert.deepEqual(writes, [])
+  act(() => ui.byType('dsh-input')[0].props.onChange({target: {value: '4567'}}))
+  openModels(ui)
   act(() => ui.byType('switch')[0].props.onChange(false))
+  assert.equal(modelSelect(ui)['aria-expanded'], false)
   assert.equal(modelSelect(ui).disabled, true)
   assert.equal(ui.byType('dsh-input')[0].props.disabled, true)
   assert.equal(ui.byType('switch')[0].props.disabled, true)
@@ -212,6 +352,8 @@ test('advanced permissions only change on explicit switch and lock the editor du
   await act(async () => finish())
   toggle(ui, '高级设置')
   assert.equal(modelSelect(ui).disabled, false)
+  assert.equal(modelSelect(ui)['aria-expanded'], false)
+  assert.equal(ui.byType('dsh-input')[0].props.value, '4567')
   assert.equal(ui.byType('switch')[0].props.checked, false)
   assert.deepEqual(writes, [false])
 })
@@ -221,7 +363,7 @@ test('models, availability and advanced switch labels follow DSH without changin
   toggle(ui, '上下文窗口')
   toggle(ui, '高级设置')
   const labels = () => [ui.byType('section')[1].props['aria-label'], ui.byType('label')[0].children[0],
-    ui.byType('switch')[0].props.label, ui.byType('option')[0].children[0]]
+    ui.byType('switch')[0].props.label, modelTrigger(ui).findByType('span').children[0]]
   assert.deepEqual(labels(), ['模型', '模型', '允许使用 ChatGPT 订阅在对话外发起请求', 'Sample'])
   includes(ui, '刷新模型', '在输入框下方选择模型。', '订阅用量已达上限，详情请查看 ChatGPT。', '上下文窗口',
     '高级设置', '允许在对话外发起请求', '例如，自动审查工具调用。')
@@ -250,6 +392,9 @@ test('context details and validation switch without losing the model, draft or s
   }})
   toggle(ui, '上下文窗口')
   const input = () => ui.byType('dsh-input')[0]?.props
+  const actions = ui.byType('div').find(node => node.props.className === 'siwc-edit-actions')
+  assert.deepEqual(actions.children.map(button => [button.children[0], button.props.variant]),
+    [['保存', 'outline'], ['重置', 'outline']])
   assert.equal(input()?.id, 'dsh-siwc-context-window')
   assert.equal(input().type, 'text')
   assert.equal(input().inputMode, 'numeric')
@@ -262,7 +407,8 @@ test('context details and validation switch without losing the model, draft or s
   assert.equal(input().placeholder, 'Server default')
   includes(ui, 'Context window (tokens)', 'Save', 'Reset', 'Current: Unknown · Default: Unknown · Max: Unknown',
     'Applies to future requests and automatic compaction. The server determines the actual limit.')
-  act(() => modelSelect(ui).onChange({target: {value: 'other'}}))
+  const other = openModels(ui)[1]
+  act(() => other.onClick())
   assert.equal(input().placeholder, '4096')
   includes(ui, 'Current: 8,192 · Default: 4,096 · Max: 16,384')
   type('16385')
@@ -270,7 +416,7 @@ test('context details and validation switch without losing the model, draft or s
   const alert = ui.byType('p').find(node => node.props.role === 'alert')
   assert.ok(alert.props.id && input()['aria-describedby'].split(' ').includes(alert.props.id))
   toggle(ui, 'Context window')
-  assert.equal(ui.byType('select').length, 0)
+  assert.equal(ui.byType('dsh-menu').length, 0)
   await ui.change('zh')
   toggle(ui, '上下文窗口')
   assert.equal(input().value, '16385')
