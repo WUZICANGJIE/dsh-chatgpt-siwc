@@ -43,6 +43,7 @@ export interface ProviderDependencies {
 
 export class ChatGPTSiwcAdapter extends LlmAdapter {
   private catalogs = new Map<string, readonly CatalogModel[]>()
+  private listing?: {id: string; request: Promise<readonly CatalogModel[]>}
   private fetcher: typeof fetch
   private readonly transport: ResponsesTransport
   readonly capabilities: CapabilityRegistry
@@ -66,17 +67,28 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
       retryableCodes: Object.freeze([...policy.retryableCodes, 'SIWC_SOCKET_INTERRUPTED']),
     })
   }
-  clearModels(): void { this.catalogs.clear() }
+  cachedModels(connectionId: string) { return this.catalogs.get(connectionId) }
+  clearModels(): void { this.catalogs.clear(); this.listing = undefined }
   resetConnections(): void { this.transport.invalidate() }
   notifyNetworkChange(): void { this.transport.notifyNetworkChange() }
-  dispose(): void { this.transport.dispose(); this.catalogs.clear() }
+  dispose(): void { this.transport.dispose(); this.clearModels() }
 
   async refreshModels(signal?: AbortSignal): Promise<readonly CatalogModel[]> {
-    return this.catalog(await this.dependencies.connection(signal), true, signal)
+    return this.loadListing(await this.dependencies.connection(signal), signal)
   }
 
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog(await this.dependencies.connection())
+    const connection = await this.dependencies.connection()
+    return this.catalogs.get(connection.id) ?? this.loadListing(connection)
+  }
+
+  // Share discovery between DSH and settings, not with cancellable inference calls.
+  private async loadListing(connection: ProviderConnection, signal?: AbortSignal) {
+    if (this.listing?.id === connection.id) return this.listing.request
+    const request = this.catalog(connection, true, signal ?? AbortSignal.timeout(20_000))
+    this.listing = {id: connection.id, request}
+    try { return await request }
+    finally { if (this.listing?.request === request) this.listing = undefined }
   }
 
   override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
@@ -100,7 +112,8 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     if (saved && !refresh) return saved
     const result = await fetchCatalog(connection.accessToken, combineSignals(signal, connection.signal),
       (input, init) => authenticatedFetch(this.fetcher, this.dependencies.connection, connection.id, input, init))
-    this.catalogs.set(connection.id, result)
+    // An inference cache miss may finish after an explicit listing. Only fill a still-cold cache.
+    if (refresh || !this.catalogs.has(connection.id)) this.catalogs.set(connection.id, result)
     return result
   }
 

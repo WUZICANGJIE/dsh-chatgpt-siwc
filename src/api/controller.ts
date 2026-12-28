@@ -17,7 +17,6 @@ export class Controller implements SiwcRemote {
   private signingIn = false
   private error?: string
   private availability: SiwcStatus['availability'] = 'ready'
-  private models: SiwcStatus['models'] = []
   private transition: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly store: ConnectionStore,
@@ -105,7 +104,6 @@ export class Controller implements SiwcRemote {
     this.connectionLifetime = new AbortController()
     this.adapter.clearModels()
     this.adapter.resetConnections()
-    this.models = []
     this.availability = 'ready'
     this.error = undefined
   }
@@ -120,21 +118,31 @@ export class Controller implements SiwcRemote {
     return next
   }
   async status(): Promise<SiwcStatus> {
+    const connection = this.connectionLifetime
     const { state, accounts } = await this.store.snapshot()
+    // A login or switch completed during the read. Do not pair old credentials
+    // with the new connection's catalog and terminal sign-in state.
+    if (connection !== this.connectionLifetime) return this.status()
     this.hydrateState(state)
+    const planEnabled = state.credential?.grantedScopes.includes('chatgpt.tokens.use.direct') ?? false
+    const models = planEnabled ? this.adapter.cachedModels(connectionId(state)) : undefined
     return {
       accounts, activeAccountId: state.accountId,
       authenticated: !!state.credential, signingIn: this.signingIn,
       email: state.registration?.displayEmail,
-      planEnabled: state.credential?.grantedScopes.includes('chatgpt.tokens.use.direct') ?? false,
+      planEnabled,
       availability: this.availability, error: this.error,
       contextWindowOverrides: state.accountId
         ? Object.entries(state.contextWindows).map(([modelId, contextWindow]) => ({modelId, contextWindow}))
         : [],
-      models: this.models.map(model => {
+      models: (models ?? []).map(model => {
         const override = Object.hasOwn(state.contextWindows, model.id) ? state.contextWindows[model.id] : undefined
-        const effective = override ?? model.defaultContextWindow
-        return {...model, ...(effective === undefined ? {} : {contextWindow: effective}),
+        const defaultContextWindow = model.context?.contextWindow
+        const effective = override ?? defaultContextWindow
+        return {id: model.id, name: model.name ?? model.id,
+          ...(defaultContextWindow === undefined ? {} : {defaultContextWindow}),
+          ...(model.maxContextWindow === undefined ? {} : {maxContextWindow: model.maxContextWindow}),
+          ...(effective === undefined ? {} : {contextWindow: effective}),
           ...(override === undefined ? {} : {contextWindowOverride: override})}
       }),
       allowBackground: state.allowBackground,
@@ -156,9 +164,10 @@ export class Controller implements SiwcRemote {
           if (this.attempt !== attempt || this.lifetime.signal.aborted) return
           await this.store.connect(value)
           this.resetConnection()
+          // The client stops polling on the first completed sign-in snapshot.
+          if (value.grantedScopes.includes('chatgpt.tokens.use.direct')) await this.refreshModels()
           this.signingIn = false
           this.attempt = undefined
-          if (value.grantedScopes.includes('chatgpt.tokens.use.direct')) await this.refreshModels()
         })).catch(error => {
           if (this.attempt !== attempt) return
           this.signingIn = false
@@ -230,33 +239,29 @@ export class Controller implements SiwcRemote {
   async refreshModels(): Promise<SiwcStatus> {
     const lifetime = this.connectionLifetime.signal
     try {
-      const models = await this.adapter.refreshModels(AbortSignal.any([lifetime, AbortSignal.timeout(20_000)]))
+      await this.adapter.refreshModels(AbortSignal.any([lifetime, AbortSignal.timeout(20_000)]))
       lifetime.throwIfAborted()
-      this.models = models.map(model => ({id: model.id, name: model.name ?? model.id,
-        ...(model.context?.contextWindow === undefined ? {} : {defaultContextWindow: model.context.contextWindow}),
-        ...(model.maxContextWindow === undefined ? {} : {maxContextWindow: model.maxContextWindow}),
-      }))
       this.error = undefined
       this.availability = 'ready'
     } catch (error) { if (!lifetime.aborted) this.capture(error) }
     return this.status()
   }
   private updateContextWindows(accountId: string,
-    mutate: (state: Pick<StoredState, 'contextWindows'>) => void,
+    mutate: (state: Pick<StoredState, 'contextWindows'>, connection: string) => void,
   ): Promise<SiwcStatus> {
     return this.serial(async () => {
       await this.store.update(state => {
         if (state.accountId !== accountId || !state.credential) {
           throw new LlmError('当前账号已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
         }
-        mutate(state)
+        mutate(state, connectionId(state))
       })
       return this.status()
     })
   }
   setContextWindow({accountId, modelId, contextWindow: value}: ContextWindowSetting): Promise<SiwcStatus> {
-    return this.updateContextWindows(accountId, state => {
-      const model = this.models.find(model => model.id === modelId)
+    return this.updateContextWindows(accountId, (state, connection) => {
+      const model = this.adapter.cachedModels(connection)?.find(model => model.id === modelId)
       const resettingStored = value === null && Object.hasOwn(state.contextWindows, modelId)
       if (!model && !resettingStored) {
         throw new LlmError('请先刷新模型目录并选择模型。', 'SIWC_MODEL_UNAVAILABLE')

@@ -28,6 +28,10 @@ function clientStatus(status: SiwcStatus): ClientStatus {
   return {...status, contextWindowOverrides, error: status.error === undefined ? undefined : settingsError(status.error)}
 }
 
+function sameAccount(a: ClientStatus, b: ClientStatus): boolean {
+  return a.activeAccountId === b.activeAccountId && a.authenticated === b.authenticated && a.planEnabled === b.planEnabled
+}
+
 function withCatalog(status: ClientStatus, catalog: ClientStatus): ClientStatus {
   const {models, contextWindowOverrides, availability, error} = catalog
   return {...status, models, contextWindowOverrides, availability, error}
@@ -54,7 +58,6 @@ export class SiwcController {
   private readonly listeners = new Set<() => void>()
   private timer?: ReturnType<typeof setTimeout>
   private disposed = false
-  private mutationGeneration = 0
   private modelsRevision = 0
   private readonly reads = new Map<ReadAction, Promise<void>>()
 
@@ -66,18 +69,29 @@ export class SiwcController {
     return () => { this.listeners.delete(listener) }
   }
 
+  openSettings(): Promise<void> {
+    // Neither a startup prefetch nor a previous mount can confirm the current account.
+    this.reads.delete('status')
+    return this.read('status')
+  }
+
   async run(action: StatusAction, value?: ActionValue): Promise<void> {
     if (action === 'status' || action === 'refreshModels') return this.read(action)
     if (this.disposed || this.snapshot.pending) return
-    this.mutationGeneration++
+    const revision = this.modelsRevision
+    const keepCatalogRead = action === 'setBackgroundAllowed' ||
+      (action === 'removeAccount' && value !== this.snapshot.status?.activeAccountId)
+    this.reads.delete('status')
+    if (!keepCatalogRead) this.reads.delete('refreshModels')
     clearTimeout(this.timer)
-    this.update({...this.snapshot, pending: action, error: undefined})
+    this.update({...this.snapshot, pending: action, error: undefined,
+      statusPending: false, modelsPending: this.reads.has('refreshModels')})
     try {
       const result = await this.invoke(action, value)
       if (this.disposed) return
       if (result.ok) {
-        this.modelsRevision++
-        this.update({...this.snapshot, status: clientStatus(result.value), pending: undefined})
+        const status = this.mergeRead('status', clientStatus(result.value), revision)
+        this.update({...this.snapshot, status, pending: undefined})
       } else this.update({...this.snapshot, pending: undefined, error: settingsError(result.error.message)})
     } catch (error) {
       if (!this.disposed) this.update({...this.snapshot, pending: undefined, error: transportError(error)})
@@ -89,22 +103,20 @@ export class SiwcController {
     const existing = this.reads.get(action)
     if (existing) return existing
     if (this.disposed || this.snapshot.pending) return Promise.resolve()
-    const generation = this.mutationGeneration
     const revision = this.modelsRevision
-    const task = Promise.resolve().then(async () => {
+    const task: Promise<void> = Promise.resolve().then(async () => {
+      if (this.reads.get(action) !== task) return
       const settled: ClientSnapshot = {[pendingField[action]]: false}
       try {
         const result = await this.invoke(action)
-        if (this.disposed || generation !== this.mutationGeneration) return
+        if (this.disposed || this.reads.get(action) !== task) return
         if (result.ok) settled.status = this.mergeRead(action, clientStatus(result.value), revision)
         else settled[errorField[action]] = settingsError(result.error.message)
       } catch (error) {
-        if (!this.disposed && generation === this.mutationGeneration) {
-          settled[errorField[action]] = transportError(error)
-        }
+        settled[errorField[action]] = transportError(error)
       } finally {
-        this.reads.delete(action)
-        if (!this.disposed) {
+        if (this.reads.get(action) === task && !this.disposed) {
+          this.reads.delete(action)
           this.update({...this.snapshot, ...settled})
           this.schedulePoll()
         }
@@ -116,17 +128,14 @@ export class SiwcController {
   }
 
   private mergeRead(action: ReadAction, result: ClientStatus, revision: number): ClientStatus {
-    let status = result
     const current = this.snapshot.status
-    const sameAccount = current && current.activeAccountId === result.activeAccountId && current.authenticated === result.authenticated
-    if (current && action !== 'status' && !sameAccount) return current
-    if (current && action === 'refreshModels') {
-      status = withCatalog(current, result)
+    if (!current) return result
+    if (!sameAccount(current, result)) return action === 'status' ? result : current
+    if (action === 'refreshModels') {
       this.modelsRevision++
-    } else if (current && sameAccount) {
-      if (this.modelsRevision !== revision) status = withCatalog(status, current)
+      return withCatalog(current, result)
     }
-    return status
+    return this.modelsRevision !== revision ? withCatalog(result, current) : result
   }
 
   private schedulePoll(): void {
@@ -159,6 +168,12 @@ export class SiwcController {
   }
 
   private update(snapshot: ClientSnapshot): void {
+    const previous = this.snapshot.status
+    if (previous && snapshot.status && !sameAccount(previous, snapshot.status)) {
+      // Old reads must neither block nor settle requests for the new account.
+      this.reads.clear()
+      snapshot = {...snapshot, statusPending: false, modelsPending: false, modelsError: undefined}
+    }
     this.snapshot = snapshot
     for (const listener of this.listeners) listener()
   }

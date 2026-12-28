@@ -164,15 +164,24 @@ export function Settings({ controller, locale }: { controller: SiwcController; l
   const copy = useSyncExternalStore(locale.subscribe, locale.getSnapshot)
   const { status, pending, error, statusPending, modelsPending, modelsError } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   useEffect(() => {
-    let loaded = false
-    const loadModels = () => {
-      const current = controller.getSnapshot()
-      if (loaded || !current.status || current.pending || current.modelsPending) return
-      loaded = true
-      if (current.status.authenticated && current.status.planEnabled && !current.status.models.length) void controller.run('refreshModels')
-    }
-    const unsubscribe = controller.subscribe(loadModels)
-    void controller.run('status').then(loadModels)
+    let attempted: string | undefined
+    const unsubscribe = controller.subscribe(() => {
+      const {status, pending, statusPending, modelsPending, error} = controller.getSnapshot()
+      if (!status || pending) return
+      if (modelsPending) {
+        attempted = status.activeAccountId
+        return
+      }
+      if (statusPending || error) return
+      if (!status.authenticated || !status.planEnabled || status.models.length || status.signingIn) {
+        attempted = undefined
+        return
+      }
+      if (!status.activeAccountId || attempted === status.activeAccountId) return
+      attempted = status.activeAccountId
+      void controller.run('refreshModels')
+    })
+    void controller.openSettings()
     return unsubscribe
   }, [controller])
   const [advanced, setAdvanced] = useState(false)
@@ -188,7 +197,8 @@ export function Settings({ controller, locale }: { controller: SiwcController; l
       <style>{styles}</style>
       {message && <p role="alert" style={{ margin: '0 0 20px', overflowWrap: 'anywhere' }}>{message}</p>}
       <Accounts copy={copy} status={status} controller={controller} busy={busy} refreshing={statusPending} />
-      {status.planEnabled && <Models copy={copy} status={status} controller={controller} busy={busy} loading={modelsPending} error={modelsError?.[copy.language]} />}
+      {status.planEnabled && <Models copy={copy} status={status} controller={controller} busy={busy}
+        loading={modelsPending || (!status.models.length && (status.signingIn || statusPending))} error={modelsError?.[copy.language]} />}
       {!status.planEnabled && status.authenticated && status.activeAccountId && status.contextWindowOverrides.length > 0 &&
         <ContextWindow copy={copy} status={{...status, models: []}} accountId={status.activeAccountId}
           controller={controller} busy={busy} />}
@@ -321,9 +331,9 @@ function Models({ copy, status, controller, busy, loading, error }: { copy: Copy
     {error && <p role="status" style={hint}>{error}</p>}
     <p style={hint}>{status.models.length
       ? copy.modelSummary(status.models.length, status.contextWindowOverrides.length)
-      : copy.noModels}</p>
+      : loading ? copy.refreshingModels : copy.noModels}</p>
     {status.availability === 'usage-limited' && <p role="status" style={{ ...hint, marginBottom: 12 }}>{copy.limited}</p>}
-    {status.availability === 'unavailable' && <p role="status" style={{ ...hint, marginBottom: 12 }}>{copy.unavailable}</p>}
+    {status.availability === 'unavailable' && !loading && <p role="status" style={{ ...hint, marginBottom: 12 }}>{copy.unavailable}</p>}
     {status.activeAccountId && <ContextWindow copy={copy} status={status} accountId={status.activeAccountId}
       controller={controller} busy={busy || Boolean(loading)} />}
   </Section>

@@ -74,7 +74,7 @@ class FixtureAuth extends SiwcAuth {
   override async revoke(value: Credential): Promise<void> { this.revoked.push(value.subject) }
 }
 
-async function fixture(cacheMeasurements?: (number | undefined)[]) {
+async function fixture(cacheMeasurements?: (number | undefined)[], beforeCatalog?: () => Promise<Response | void>) {
   const originalFetch = globalThis.fetch
   const signals: {account: string; signal?: AbortSignal | null}[] = []
   let requestIndex = 0
@@ -82,6 +82,8 @@ async function fixture(cacheMeasurements?: (number | undefined)[]) {
     const account = new Headers(init?.headers).get('authorization')?.endsWith('-b') ? 'b' : 'a'
     if (String(input).endsWith('/models')) {
       signals.push({account, signal: init?.signal})
+      const response = await beforeCatalog?.()
+      if (response) return response
       return Response.json({models: [{slug: `model-${account}`, display_name: `Model ${account}`, visibility: 'list', context_window: 128000, max_context_window: 256000}]})
     }
     assert.equal(String(input), 'https://api.openai.com/v1/responses')
@@ -108,6 +110,133 @@ async function finishLogin(controller: Controller): Promise<void> {
   }
   assert.fail('Fixture login did not settle')
 }
+
+test('a sign-in poll cannot finish before the first model catalog settles', async () => {
+  let start!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  const value = await fixture(undefined, () => { start(); return blocked })
+  try {
+    const {controller, auth, signals} = value
+    await controller.signOut()
+    await controller.addAccount()
+    auth.attempts[0].resolve(credential('b'))
+    await started
+    const poll = await controller.status()
+    assert.equal(poll.authenticated, true)
+    assert.deepEqual(poll.models, [])
+    assert.equal(poll.signingIn, true, 'the client must keep polling during the Host catalog read')
+    const listing = controller.adapter.listModels('chatgpt-siwc')
+    await new Promise(resolve => setImmediate(resolve))
+    release()
+    assert.deepEqual((await listing).map(model => model.id), ['model-b'])
+    await finishLogin(controller)
+    assert.deepEqual((await controller.status()).models.map(model => model.id), ['model-b'])
+    assert.equal(signals.length, 1)
+  } finally { release(); await value.close() }
+})
+
+test('settings can use the active DSH adapter catalog without a second GET', async () => {
+  const value = await fixture()
+  try {
+    const {controller, a, store, signals} = value
+    await controller.adapter.listModels('chatgpt-siwc')
+    assert.deepEqual((await controller.status()).models.map(model => model.id), ['model-a'])
+    const saved = await controller.setContextWindow({accountId: a, modelId: 'model-a', contextWindow: 64000})
+    assert.equal(saved.models[0].contextWindow, 64000)
+    assert.equal(saved.models[0].defaultContextWindow, 128000)
+    assert.equal(signals.length, 1)
+    await store.connect(credential('b'))
+    assert.deepEqual((await controller.status()).models, [])
+  } finally { await value.close() }
+})
+
+test('empty sign-in catalogs retain the cold status shape and no grant skips the GET', async () => {
+  const value = await fixture(undefined, async () => Response.json({models: []}))
+  try {
+    const {controller, auth, signals} = value
+    const cold = await controller.status()
+    await controller.addAccount()
+    auth.attempts[0].resolve(credential('b'))
+    await finishLogin(controller)
+    const empty = await controller.status()
+    assert.deepEqual(empty.models, [])
+    assert.deepEqual(Object.keys(empty).sort(), Object.keys(cold).sort())
+    await controller.addAccount()
+    auth.attempts[1].resolve({...credential('c'), grantedScopes: []})
+    await finishLogin(controller)
+    assert.equal((await controller.status()).planEnabled, false)
+    assert.equal(signals.length, 1)
+  } finally { await value.close() }
+})
+
+test('a failed login catalog settles with a retryable error and releases the shared request', async () => {
+  let fail = true
+  const value = await fixture(undefined, async () => fail ? Response.json({invalid: true}) : undefined)
+  try {
+    const {controller, auth, signals} = value
+    await controller.addAccount()
+    auth.attempts[0].resolve(credential('b'))
+    await finishLogin(controller)
+    const failed = await controller.status()
+    assert.equal(failed.authenticated, true)
+    assert.equal(failed.availability, 'unavailable')
+    assert.equal(failed.error, 'ChatGPT 模型目录格式错误。')
+    assert.equal(signals.length, 1)
+    fail = false
+    const [listed, retried] = await Promise.all([controller.adapter.listModels('chatgpt-siwc'), controller.refreshModels()])
+    assert.equal(signals.length, 2)
+    assert.equal(retried.error, undefined)
+    assert.equal(retried.models[0].id, 'model-b')
+    assert.equal(listed[0].id, 'model-b')
+  } finally { await value.close() }
+})
+
+test('late inference discovery cannot replace a refreshed catalog or invalidate its settings', async () => {
+  let release!: (response: Response) => void
+  const old = new Promise<Response>(resolve => { release = resolve })
+  let reads = 0
+  const value = await fixture(undefined, async () => ++reads === 1 ? old : undefined)
+  try {
+    const {controller, a} = value
+    const resolving = controller.adapter.resolveModel('chatgpt-siwc', 'old-model')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await controller.refreshModels()).models[0].id, 'model-a')
+    release(Response.json({models: [{slug: 'old-model', display_name: 'Old', visibility: 'list'}]}))
+    assert.equal((await resolving).id, 'old-model')
+    assert.equal((await controller.status()).models[0].id, 'model-a')
+    const saved = await controller.setContextWindow({accountId: a, modelId: 'model-a', contextWindow: 64000})
+    assert.equal(saved.models[0].contextWindow, 64000)
+  } finally { await value.close() }
+})
+
+test('a poll started before login cannot report completion with a signed-out snapshot', async () => {
+  const value = await fixture()
+  try {
+    const {controller, store, auth} = value
+    await controller.signOut()
+    await controller.addAccount()
+    const snapshot = store.snapshot.bind(store)
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    store.snapshot = async () => {
+      store.snapshot = snapshot
+      const previous = await snapshot()
+      await blocked
+      return previous
+    }
+    const poll = controller.status()
+    await new Promise(resolve => setImmediate(resolve))
+    auth.attempts[0].resolve(credential('b'))
+    await finishLogin(controller)
+    release()
+    const result = await poll
+    assert.ok(result.signingIn || result.authenticated, 'a stale snapshot must not stop polling')
+    const settled = result.signingIn ? await controller.status() : result
+    assert.equal(settled.signingIn, false)
+    assert.equal(settled.models[0].id, 'model-b')
+  } finally { await value.close() }
+})
 
 test('adding another account keeps the old account live until OAuth completes', async () => {
   const value = await fixture()

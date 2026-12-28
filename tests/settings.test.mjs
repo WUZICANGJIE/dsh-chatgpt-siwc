@@ -66,6 +66,10 @@ async function mount(t, status, remote = {}, active = 'zh', createNodeMock) {
   const byType = type => tree.root.findAllByType(type)
   return {
     byType, controller: element.props.controller,
+    async reopen() {
+      act(() => tree.unmount())
+      await act(async () => { tree = create(component(), {createNodeMock}) })
+    },
     text: () => tree.root.findAll(node => typeof node.type === 'string')
       .flatMap(node => node.children.filter(child => typeof child === 'string')).join(' '),
     async change(language) {
@@ -216,6 +220,228 @@ test('sign-in progress, selected account and missing plan access use the current
   includes(limited, '请重新连接，授权使用 ChatGPT 订阅。')
   await limited.change('en')
   includes(limited, 'Reconnect to grant access to your ChatGPT plan.')
+})
+
+test('a signed-out mount loads an empty catalog once after login and again on account change', async t => {
+  let status = signedOut
+  const loads = []
+  const ui = await mount(t, signedOut, {
+    async status() { return ok(status) },
+    async addAccount() { return ok({...signedOut, signingIn: true}) },
+    async switchAccount(activeAccountId) {
+      status = {...connected, activeAccountId, models: []}
+      return ok(status)
+    },
+    async refreshModels() {
+      loads.push(status.activeAccountId)
+      status = {...status, models: [{id: 'example', name: status.activeAccountId}]}
+      return ok(status)
+    },
+  })
+  await act(async () => click(ui, '使用 ChatGPT 登录'))
+  const poll = () => act(async () => ui.controller.run('status'))
+  status = {...connected, models: [], signingIn: true}
+  await poll()
+  assert.deepEqual(loads, [], 'do not race the host sign-in refresh')
+  status = {...status, signingIn: false}
+  await poll()
+  assert.deepEqual(loads, ['active-account'])
+  includes(ui, '已加载 1 个模型')
+  await act(async () => click(ui, '切换'))
+  await poll()
+  assert.deepEqual(loads, ['active-account', 'second-account'])
+  toggle(ui, '上下文窗口')
+  assert.equal(modelTrigger(ui).findByType('span').children[0], 'second-account')
+})
+
+test('reopening waits for fresh account status before loading and keeps the empty hint out of pending reads', async t => {
+  let waiting = false, loads = 0
+  const account = Promise.withResolvers()
+  const models = Promise.withResolvers()
+  const ui = await mount(t, connected, {
+    async status() { return waiting ? account.promise : ok(connected) },
+    async refreshModels() { loads++; return models.promise },
+  })
+  assert.equal(loads, 0)
+  waiting = true
+  await ui.reopen()
+  includes(ui, '已加载 1 个模型')
+  await act(async () => account.resolve(ok({...connected, models: []})))
+  assert.equal(loads, 1)
+  assert.ok(!ui.text().includes('请刷新列表'))
+  includes(ui, '正在刷新模型…')
+  await ui.change('en')
+  includes(ui, 'Refreshing models…')
+  await act(async () => models.resolve(ok(connected)))
+  includes(ui, '1 model loaded')
+  assert.equal(loads, 1)
+})
+
+test('a stale model read cannot block another account or leak a late error into it', async t => {
+  const first = Promise.withResolvers()
+  const empty = {...connected, models: []}
+  let status = empty
+  const calls = []
+  const ui = await mount(t, empty, {
+    async status() { return ok(status) },
+    async refreshModels() {
+      calls.push(status.activeAccountId)
+      if (calls.length === 1) return first.promise
+      return ok({...status, models: [{id: 'b', name: 'Second'}]})
+    },
+  })
+  status = {...empty, activeAccountId: 'second-account'}
+  await act(async () => click(ui, '刷新账号'))
+  assert.deepEqual(calls, ['active-account', 'second-account'])
+  includes(ui, '已加载 1 个模型')
+  await act(async () => first.resolve(failure('ChatGPT 模型目录格式错误。')))
+  assert.equal(ui.controller.getSnapshot().modelsError, undefined)
+  toggle(ui, '上下文窗口')
+  assert.equal(modelTrigger(ui).findByType('span').children[0], 'Second')
+})
+
+test('empty or failed model reads stop until a manual retry, even across a pending remount', async t => {
+  const first = Promise.withResolvers()
+  const empty = {...connected, models: []}
+  let calls = 0
+  const ui = await mount(t, empty, {async refreshModels() {
+    calls++
+    if (calls === 1) return first.promise
+    if (calls === 2) throw new Error('offline')
+    return ok(calls === 3 ? connected : empty)
+  }})
+  await ui.reopen()
+  await act(async () => first.resolve(ok(empty)))
+  await act(async () => click(ui, '刷新账号'))
+  includes(ui, '暂无可用模型，请刷新列表。')
+  assert.equal(calls, 1)
+  const retry = () => act(async () => click(ui, '刷新模型'))
+  await retry()
+  includes(ui, '连接 DSH 服务失败，请重试。')
+  assert.equal(calls, 2)
+  await retry()
+  includes(ui, '已加载 1 个模型')
+  await retry()
+  includes(ui, '暂无可用模型，请刷新列表。')
+  assert.equal(calls, 4, 'an explicit refresh returning zero models must not auto-refresh again')
+})
+
+test('empty or failed catalogs get one fresh attempt per login, switch and settings visit', async t => {
+  const empty = {...connected, models: []}
+  const failed = {...empty, availability: 'unavailable', error: 'ChatGPT 模型目录格式错误。'}
+  let current = signedOut
+  const calls = []
+  const ui = await mount(t, signedOut, {
+    async status() { return ok(current) },
+    async addAccount() { current = failed; return ok(current) },
+    async switchAccount(activeAccountId) { current = {...empty, activeAccountId}; return ok(current) },
+    async refreshModels() {
+      calls.push(current.activeAccountId)
+      if (calls.length === 2) current = empty
+      if (calls.length === 3) current = connected
+      return ok(current)
+    },
+  })
+  await act(async () => click(ui, '使用 ChatGPT 登录'))
+  includes(ui, '暂无可用模型，请刷新列表。')
+  await act(async () => click(ui, '刷新账号'))
+  assert.equal(calls.length, 1, 'a failed attempt is not a retry loop')
+  await ui.reopen()
+  includes(ui, '暂无可用模型，请刷新列表。')
+  assert.equal(calls.length, 2)
+  await ui.reopen()
+  includes(ui, '已加载 1 个模型')
+  await ui.reopen()
+  assert.equal(calls.length, 3, 'a populated catalog does not need a refresh')
+  await act(async () => click(ui, '切换'))
+  await act(async () => click(ui, '刷新账号'))
+  assert.deepEqual(calls, ['active-account', 'active-account', 'active-account', 'second-account'])
+})
+
+test('a cached empty account never starts a refresh before fresh status confirms access', async t => {
+  let status = {...connected, models: []}
+  let calls = 0
+  const ui = await mount(t, status, {
+    async status() { return ok(status) },
+    async refreshModels() { calls++; return ok(status) },
+  })
+  assert.equal(calls, 1)
+  status = {...status, planEnabled: false}
+  await ui.reopen()
+  includes(ui, '请重新连接，授权使用 ChatGPT 订阅。')
+  assert.equal(calls, 1)
+  status = {...connected, models: []}
+  await act(async () => click(ui, '刷新账号'))
+  assert.equal(calls, 2, 'restoring access to the same account enables a fresh attempt')
+})
+
+test('a switch does not wait for an obsolete account status read', async t => {
+  let slow = false
+  const old = Promise.withResolvers()
+  const next = {...connected, activeAccountId: 'second-account'}
+  const ui = await mount(t, connected, {
+    async status() { return slow ? old.promise : ok(connected) },
+    async switchAccount() { return ok({...next, models: []}) },
+    async refreshModels() { return ok(next) },
+  })
+  slow = true
+  await act(async () => click(ui, '刷新账号'))
+  await act(async () => click(ui, '切换'))
+  assert.equal(ui.controller.getSnapshot().status.models.length, 1)
+  await act(async () => old.resolve(ok(connected)))
+  assert.equal(ui.controller.getSnapshot().status.activeAccountId, 'second-account')
+})
+
+test('mount confirms the active account even when startup status is still in flight', async t => {
+  const startup = Promise.withResolvers()
+  const current = {...connected, activeAccountId: 'second-account'}
+  let reads = 0
+  const ui = await mount(t, signedOut, {
+    async status() { return ++reads === 1 ? startup.promise : ok(current) },
+  })
+  await act(async () => startup.resolve(ok(connected)))
+  assert.equal(ui.controller.getSnapshot().status.activeAccountId, 'second-account')
+  assert.equal(reads, 2)
+})
+
+test('a background preference write and the first catalog read survive either completion order', async t => {
+  for (const writeFirst of [true, false]) {
+    const models = Promise.withResolvers()
+    const write = Promise.withResolvers()
+    const empty = {...connected, models: []}
+    let calls = 0
+    const ui = await mount(t, empty, {
+      async refreshModels() { calls++; return models.promise },
+      async setBackgroundAllowed() { return write.promise },
+    })
+    toggle(ui, '高级设置')
+    const control = ui.byType('switch')[0]
+    assert.equal(control.props.disabled, false)
+    await act(async () => { control.props.onChange(false) })
+    const finishWrite = () => act(async () => write.resolve(ok({...empty, allowBackground: false})))
+    const finishRead = () => act(async () => models.resolve(ok(connected)))
+    if (writeFirst) await finishWrite()
+    await finishRead()
+    if (!writeFirst) await finishWrite()
+    assert.equal(ui.byType('switch')[0].props.checked, false)
+    assert.equal(ui.controller.getSnapshot().status.models[0]?.id, 'sample')
+    assert.equal(calls, 1)
+  }
+})
+
+test('removing another account does not discard the active account’s first model read', async t => {
+  const models = Promise.withResolvers()
+  const empty = {...connected, models: []}
+  const ui = await mount(t, empty, {
+    async refreshModels() { return models.promise },
+    async removeAccount(id) { return ok({...empty, accounts: empty.accounts.filter(account => account.id !== id)}) },
+  })
+  openAccount(ui, 1)
+  click(ui, '退出登录')
+  await act(async () => click(ui, '退出登录'))
+  await act(async () => models.resolve(ok(connected)))
+  assert.equal(accountMenus(ui).length, 2)
+  assert.equal(ui.controller.getSnapshot().status.models[0]?.id, 'sample')
 })
 
 test('loading and refreshing messages change while reads are pending', async t => {
