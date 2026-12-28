@@ -6,7 +6,7 @@ import { ProviderError } from '../provider/errors.js'
 import { ConnectionStore, connectionId, deriveReplayScope, type StoredState } from '../storage/state.js'
 import { authorizeCall, type SessionLineage } from '../policy/authorize.js'
 import { openSignIn } from './browser.js'
-import type { SiwcRemote, SiwcStatus, ContextWindowSetting } from './types.js'
+import type { ClearContextWindowsSetting, ContextWindowSetting, SiwcRemote, SiwcStatus } from './types.js'
 
 export class Controller implements SiwcRemote {
   readonly adapter: ChatGPTSiwcAdapter
@@ -128,6 +128,9 @@ export class Controller implements SiwcRemote {
       email: state.registration?.displayEmail,
       planEnabled: state.credential?.grantedScopes.includes('chatgpt.tokens.use.direct') ?? false,
       availability: this.availability, error: this.error,
+      contextWindowOverrides: state.accountId
+        ? Object.entries(state.contextWindows).map(([modelId, contextWindow]) => ({modelId, contextWindow}))
+        : [],
       models: this.models.map(model => {
         const override = Object.hasOwn(state.contextWindows, model.id) ? state.contextWindows[model.id] : undefined
         const effective = override ?? model.defaultContextWindow
@@ -238,23 +241,43 @@ export class Controller implements SiwcRemote {
     } catch (error) { if (!lifetime.aborted) this.capture(error) }
     return this.status()
   }
-  async setContextWindow(setting: ContextWindowSetting): Promise<SiwcStatus> {
+  private updateContextWindows(accountId: string,
+    mutate: (state: Pick<StoredState, 'contextWindows'>) => void,
+  ): Promise<SiwcStatus> {
     return this.serial(async () => {
-      const model = this.models.find(model => model.id === setting.modelId)
-      if (!model) throw new LlmError('请先刷新模型目录并选择模型。', 'SIWC_MODEL_UNAVAILABLE')
-      const value = setting.contextWindow
-      if (value !== null && (!Number.isSafeInteger(value) || value <= 0 ||
-        (model.maxContextWindow !== undefined && value > model.maxContextWindow))) {
-        throw new LlmError('上下文窗口须为正整数，且不超过服务端提供的最大值。', 'SIWC_INVALID_CONTEXT_WINDOW')
-      }
       await this.store.update(state => {
-        if (state.accountId !== setting.accountId || !state.credential) {
+        if (state.accountId !== accountId || !state.credential) {
           throw new LlmError('当前账号已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
         }
-        if (value === null) delete state.contextWindows[setting.modelId]
-        else state.contextWindows = {...state.contextWindows, [setting.modelId]: value}
+        mutate(state)
       })
       return this.status()
+    })
+  }
+  setContextWindow({accountId, modelId, contextWindow: value}: ContextWindowSetting): Promise<SiwcStatus> {
+    return this.updateContextWindows(accountId, state => {
+      const model = this.models.find(model => model.id === modelId)
+      const resettingStored = value === null && Object.hasOwn(state.contextWindows, modelId)
+      if (!model && !resettingStored) {
+        throw new LlmError('请先刷新模型目录并选择模型。', 'SIWC_MODEL_UNAVAILABLE')
+      }
+      if (value !== null && (!Number.isSafeInteger(value) || value <= 0 ||
+        (model?.maxContextWindow !== undefined && value > model.maxContextWindow))) {
+        throw new LlmError('上下文窗口须为正整数，且不超过服务端提供的最大值。', 'SIWC_INVALID_CONTEXT_WINDOW')
+      }
+      if (value === null) delete state.contextWindows[modelId]
+      else state.contextWindows = {...state.contextWindows, [modelId]: value}
+    })
+  }
+  clearContextWindows({accountId, expected}: ClearContextWindowsSetting): Promise<SiwcStatus> {
+    return this.updateContextWindows(accountId, state => {
+      const snapshot = new Map(expected.map(({modelId, contextWindow}) => [modelId, contextWindow]))
+      const current = Object.entries(state.contextWindows)
+      if (snapshot.size !== expected.length || snapshot.size !== current.length ||
+        current.some(([id, value]) => snapshot.get(id) !== value)) {
+        throw new LlmError('上下文窗口设置已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
+      }
+      state.contextWindows = {}
     })
   }
   async setBackgroundAllowed(allowed: boolean): Promise<SiwcStatus> {

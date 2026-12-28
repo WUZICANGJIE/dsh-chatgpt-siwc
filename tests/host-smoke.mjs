@@ -54,7 +54,9 @@ const adapter = new ChatGPTSiwcAdapter({
   },
 })
 const session = {id:'fixture',requestHeader:()=>({config:route}),toolHistory:()=>[],append(){}}
-const agent = {session,options:route}
+const agent = {session,options:route,model:{current:()=>route}}
+// DSH 0.4 resolves title and timeline routes through an auxiliary model slot.
+const slot = {resolve:async primary=>({route:primary,configure:controls=>controls})}
 const engine = {ctx, config:resolveConfig(), answeredRoute:{stateOf:()=>route}}
 try {
   await ctx.plugin(Llm)
@@ -62,10 +64,10 @@ try {
   assert.deepEqual((await adapter.listModels(route.provider)).map(m=>m.id),[route.model])
   const messages = [createUserMessage({content:[{type:'text',text:'Hello'}]})]
   const results = await Promise.allSettled([
-    BasicCompactionEngine.prototype.summarize.call(engine,{messages},agent).then(r=>assert.equal(r.summary[0].text,'Fixture OK')),
+    BasicCompactionEngine.prototype.summarize.call(engine,{messages,inputTokens:2},agent).then(r=>assert.equal(r.summary[0].text,'Fixture OK')),
     executeSessionTitleLlm(ctx,resolveSessionTitleLlmConfig({maxInputBytes:4096,maxOutputTokens:64,timeoutMs:5000}),
       {route,session,signal:new AbortController().signal},'fixture',
-      {messageSeqs:[1],input:'Hello',system:'Title',selectReasoningEffort:()=>undefined}).then(r=>assert.equal(r.blocks[0].text,'Fixture OK')),
+      {slot,messageSeqs:[1],input:'Hello',system:'Title',selectReasoningEffort:()=>undefined}).then(r=>assert.equal(r.blocks[0].text,'Fixture OK')),
     (async()=>{ for await (const _ of ctx.llm.stream({...route,messages,sessionId:session.id})) {} })(),
   ])
   for (const [i,res] of results.entries()) console.log(['compaction','title','chat'][i],res.status,res.reason?.message ?? '')
@@ -75,7 +77,7 @@ try {
     const { summarizeReport } = await import(timeline)
     reply = JSON.stringify(report)
     const result = await summarizeReport(ctx.llm, {
-      draft: { level: 0, start: 0, end: 1000 }, request: { ...route, messages }, children: [],
+      slot, draft: { level: 0, start: 0, end: 1000 }, request: { ...route, messages }, children: [],
       settings: { language: 'en', levelPrompts: {}, summaryPrompt: 'Test', maxResponseBytes: 16384, reportMaxTokens: 4096 },
       record: async request => {
         assert.equal(request.purpose, 'timeline-report')

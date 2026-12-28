@@ -1,12 +1,11 @@
-import { useEffect, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import {
-  Button, DisclosureRow, IconContextInjectionOutlineRegular,
-  IconSettingsOutlineRegular, Switch, Tag,
+  Button, DisclosureRow, IconEllipsisOutlineRegular, Menu,
+  IconLoadingOutlineRegular, IconRefreshOutlineRegular, IconSettingsOutlineRegular, Switch, Tag, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ClientStatus, SiwcController } from './controller.js'
 import type { Copy, settingsLocale } from './locale.js'
 import { ContextWindow } from './ContextWindow.js'
-import { ModelMenu } from './ModelMenu.js'
 
 const secondary = 'var(--dsw-alias-label-secondary)'
 const row: CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }
@@ -34,23 +33,8 @@ const styles = `
     max-width: 100%;
     text-align: center;
   }
-  .siwc-account-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px var(--siwc-gap);
-    max-width: 100%;
-    margin-inline-start: auto;
-  }
+  .siwc-account-actions { display: flex; align-items: center; gap: 8px; }
   .siwc-account-actions .siwc-outline { min-width: var(--siwc-button); }
-  /* Align with Save/Reset without making the whole column clickable. */
-  .siwc-account-actions > span {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: var(--siwc-button);
-    justify-items: end;
-    gap: var(--siwc-gap);
-  }
   .siwc-settings .siwc-text-action {
     border-inline: 0;
     padding-inline: 6px;
@@ -58,8 +42,11 @@ const styles = `
     justify-content: center;
     white-space: nowrap;
   }
-  .siwc-account-actions .siwc-text-action { max-width: none; }
-  .siwc-settings .siwc-refresh { margin-inline-start: auto; }
+  .siwc-settings .siwc-icon-action { width: 28px; height: 28px; padding: 0; flex: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    .siwc-settings .siwc-icon-action[aria-busy=true] svg { animation: siwc-spin 1s linear infinite; }
+  }
+  @keyframes siwc-spin { to { transform: rotate(1turn); } }
   .siwc-settings .siwc-slot { min-width: min(100%, var(--siwc-slot)); }
   .siwc-settings .siwc-add { height: auto; min-height: 34px; font-size: 13px; }
   /* Paint the native transparent border instead of a second, inset stroke. */
@@ -128,6 +115,38 @@ const styles = `
     .siwc-settings .siwc-model, .siwc-settings .siwc-outline { border-color: ButtonText; }
     .siwc-model-options > button:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   }
+  .siwc-overrides { margin: 0; padding: 0; list-style: none; }
+  .siwc-overrides > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 8px;
+  }
+  .siwc-missing-model {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    overflow-wrap: anywhere;
+  }
+  /* The auto track excludes the negative end margin; keep the full padded hit area. */
+  .siwc-overrides .siwc-text-action { max-width: none; }
+  .siwc-settings .siwc-override {
+    border-radius: var(--dsw-radius-lg, 16px);
+    display: flex;
+    min-width: 0;
+    border: 0;
+    align-items: center;
+    gap: 8px;
+    justify-content: space-between;
+    min-height: 32px;
+    height: auto;
+    padding: 2px 8px;
+    width: 100%;
+    box-sizing: border-box;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
   .siwc-settings .siwc-input { padding-inline: 10px; }
   .siwc-settings .siwc-edit-actions {
     display: grid;
@@ -169,7 +188,10 @@ export function Settings({ controller, locale }: { controller: SiwcController; l
       <style>{styles}</style>
       {message && <p role="alert" style={{ margin: '0 0 20px', overflowWrap: 'anywhere' }}>{message}</p>}
       <Accounts copy={copy} status={status} controller={controller} busy={busy} refreshing={statusPending} />
-      {status.planEnabled && <Models copy={copy} key={status.activeAccountId} status={status} controller={controller} busy={busy} loading={modelsPending} error={modelsError?.[copy.language]} />}
+      {status.planEnabled && <Models copy={copy} status={status} controller={controller} busy={busy} loading={modelsPending} error={modelsError?.[copy.language]} />}
+      {!status.planEnabled && status.authenticated && status.activeAccountId && status.contextWindowOverrides.length > 0 &&
+        <ContextWindow copy={copy} status={{...status, models: []}} accountId={status.activeAccountId}
+          controller={controller} busy={busy} />}
       {status.authenticated && <div>
         <DisclosureRow rowClassName="siwc-disclosure" icon={<IconSettingsOutlineRegular />} title={copy.advanced} expandable expandOnRowClick
           open={advanced} onToggle={() => setAdvanced(value => !value)}>
@@ -187,6 +209,61 @@ export function Settings({ controller, locale }: { controller: SiwcController; l
   )
 }
 
+function RefreshButton({ label, loading, disabled, onClick }: {
+  label: string; loading?: boolean; disabled: boolean; onClick: () => void
+}) {
+  const Icon = loading ? IconLoadingOutlineRegular : IconRefreshOutlineRegular
+  return <Tooltip label={label} portal side="top" align="end">
+    <Button type="button" className="siwc-icon-action siwc-refresh" size="sm" variant="ghost"
+      aria-label={label} aria-busy={Boolean(loading)} disabled={disabled || Boolean(loading)} onClick={onClick}>
+      <Icon size={16} aria-hidden />
+    </Button>
+  </Tooltip>
+}
+
+function AccountActions({ copy, account, name, current, locked, controller, confirm }: {
+  copy: Copy; account: ClientStatus['accounts'][number]; name: string; current: boolean; locked: boolean
+  controller: SiwcController; confirm: (id?: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (locked) setOpen(false)
+  }, [locked])
+  const items = []
+  if (!account.authenticated || current || !account.planEnabled) {
+    items.push({id: 'login', label: account.authenticated ? copy.reconnect : copy.signInAgain})
+  }
+  if (account.authenticated) items.push({id: 'remove', label: copy.signOut, danger: true})
+  const expanded = open && !locked
+  return <div className="siwc-account-actions" onKeyDown={event => {
+    // Native Menu commits on Tab. Leave via the trigger without starting sign-in.
+    if (!expanded || event.key !== 'Tab') return
+    event.preventDefault()
+    event.stopPropagation()
+    setOpen(false)
+    trigger.current?.focus({preventScroll: true})
+  }}>
+    {!current && account.authenticated && <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={locked}
+      onClick={() => { confirm(); void controller.run('switchAccount', account.id) }}>{copy.switchAccount}</Button>}
+    <Menu open={expanded} items={items} portal align="end" autoFocus onClose={() => setOpen(false)}
+      onSelect={id => {
+        setOpen(false)
+        if (locked) return
+        if (id === 'remove') confirm(account.id)
+        if (id === 'login') void controller.run('reauthorizeAccount', account.id)
+      }} anchor={
+        <Tooltip label={copy.accountActions} disabled={expanded} portal side="top" align="end">
+          <Button ref={trigger} type="button" className="siwc-icon-action" variant="ghost" size="sm" disabled={locked}
+            aria-haspopup="menu" aria-expanded={expanded} aria-label={`${copy.accountActions}: ${name}`}
+            onClick={() => { confirm(); setOpen(!open) }}>
+            <IconEllipsisOutlineRegular size={16} aria-hidden />
+          </Button>
+        </Tooltip>
+      } />
+  </div>
+}
+
 function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; status: ClientStatus; controller: SiwcController; busy: boolean; refreshing?: boolean }) {
   const [removing, setRemoving] = useState<string>()
   const locked = busy || status.signingIn
@@ -195,8 +272,8 @@ function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; 
     if (email) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1)
   }
   return <Section title={copy.account} action={
-    <Button className="siwc-action siwc-text-action siwc-refresh" size="sm" variant="ghost" disabled={busy || refreshing}
-      onClick={() => { void controller.run('status') }}>{refreshing ? copy.refreshing : copy.refresh}</Button>
+    <RefreshButton label={refreshing ? copy.refreshingAccount : copy.refreshAccount} loading={refreshing}
+      disabled={busy} onClick={() => { void controller.run('status') }} />
   }>
     {status.accounts.length > 0 ? <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 12px' }}>
       {status.accounts.map((account) => {
@@ -205,24 +282,16 @@ function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; 
         const repeatedEmail = email && emailCounts.get(email)! > 1
         const name = email ?? `${copy.account} ${account.id.slice(0, 8)}`
         return <li key={account.id} style={{ padding: '4px 0' }}>
-          <div style={spread}>
-            <div style={{ ...row, minWidth: 0, flex: '1 1 240px', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', alignItems: 'center', gap: 12 }}>
+            <div style={{ ...row, minWidth: 0 }}>
               <span style={{ fontWeight: current ? 600 : 400, overflowWrap: 'anywhere', minWidth: 0 }}>{name}{repeatedEmail && <span style={{ color: secondary, fontSize: 12, marginLeft: 8 }}>{account.id.slice(0, 8)}</span>}</span>
               {current && <Tag tone="info">{account.authenticated ? copy.active : copy.selected}</Tag>}
               {!account.authenticated && <Tag tone="warning">{copy.signInRequired}</Tag>}
             </div>
-            <div className="siwc-account-actions">
-              {!current && account.authenticated && <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={locked}
-                onClick={() => { setRemoving(undefined); void controller.run('switchAccount', account.id) }}>{copy.switchAccount}</Button>}
-              <span>
-                {(!account.authenticated || current || !account.planEnabled) && <Button className="siwc-action siwc-text-action" size="sm" variant="ghost" disabled={locked}
-                  onClick={() => { void controller.run('reauthorizeAccount', account.id) }}>{account.authenticated ? copy.reconnect : copy.signInAgain}</Button>}
-                {account.authenticated && <Button className="siwc-action siwc-text-action" size="sm" variant="ghost" disabled={locked}
-                  onClick={() => { setRemoving(account.id) }}>{copy.signOut}</Button>}
-              </span>
-            </div>
+            <AccountActions copy={copy} account={account} current={current} locked={locked} controller={controller}
+              name={repeatedEmail ? `${name} ${account.id.slice(0, 8)}` : name} confirm={setRemoving} />
           </div>
-          {removing === account.id && <div style={{ ...row, marginTop: 12 }} role="group" aria-label={copy.confirmSignOut}>
+          {removing === account.id && account.authenticated && <div style={{ ...row, marginTop: 12 }} role="group" aria-label={copy.confirmSignOut}>
             <span style={{ fontSize: 12, flex: '1 1 220px' }}>{copy.signOutPrompt}</span>
             <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={locked} onClick={() => { setRemoving(undefined) }}>{copy.cancel}</Button>
             <Button className="siwc-action" size="sm" disabled={locked} onClick={() => { setRemoving(undefined); void controller.run('removeAccount', account.id) }}>{copy.signOut}</Button>
@@ -235,42 +304,28 @@ function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; 
         size="sm" variant={status.accounts.length ? 'outline' : 'primary'} disabled={locked} onClick={() => { void controller.run('addAccount') }}>
         {status.accounts.length ? copy.addAccount : copy.signIn}
       </Button>
-      {status.signingIn && <>
-        <span role="status" style={{ ...hint, flex: '1 1 180px' }}>{copy.continueInBrowser}</span>
+      {status.signingIn && <div style={{ ...row, flexWrap: 'nowrap' }}>
+        <span role="status" style={hint}>{copy.continueInBrowser}</span>
         <Button className="siwc-action" size="sm" disabled={busy} onClick={() => { void controller.run('cancelSignIn') }}>{copy.cancel}</Button>
-      </>}
+      </div>}
     </div>
     {status.authenticated && !status.planEnabled && <p role="status" style={{ ...hint, marginTop: 12 }}>{copy.grantAccess}</p>}
   </Section>
 }
 
 function Models({ copy, status, controller, busy, loading, error }: { copy: Copy; status: ClientStatus; controller: SiwcController; busy: boolean; loading?: boolean; error?: string }) {
-  const [expanded, setExpanded] = useState(false)
-  const [selectedModel, setSelectedModel] = useState('')
-  const model = status.models.find(model => model.id === selectedModel) ?? status.models[0]
   return <Section title={copy.models} action={
-    <Button className="siwc-action siwc-text-action siwc-refresh" size="sm" variant="ghost" disabled={busy || loading || !status.planEnabled}
-      onClick={() => { void controller.run('refreshModels') }}>{loading ? copy.refreshing : copy.refreshModels}</Button>
+    <RefreshButton label={loading ? copy.refreshingModels : copy.refreshModels} loading={loading}
+      disabled={busy || !status.planEnabled} onClick={() => { void controller.run('refreshModels') }} />
   }>
     {error && <p role="status" style={hint}>{error}</p>}
-    <p style={hint}>{status.models.length ? copy.chooseModel : copy.noModels}</p>
+    <p style={hint}>{status.models.length
+      ? copy.modelSummary(status.models.length, status.contextWindowOverrides.length)
+      : copy.noModels}</p>
     {status.availability === 'usage-limited' && <p role="status" style={{ ...hint, marginBottom: 12 }}>{copy.limited}</p>}
     {status.availability === 'unavailable' && <p role="status" style={{ ...hint, marginBottom: 12 }}>{copy.unavailable}</p>}
-    {model && <div style={{ marginTop: 12 }}>
-      <DisclosureRow rowClassName="siwc-disclosure" icon={<IconContextInjectionOutlineRegular />} title={copy.contextWindow} expandable expandOnRowClick
-        open={expanded} onToggle={() => setExpanded(value => !value)}>
-        {expanded && <div className="siwc-field siwc-columns">
-          <label htmlFor="dsh-siwc-model">{copy.model}</label>
-          <ModelMenu label={copy.model} models={status.models} model={model}
-            disabled={busy || Boolean(loading)} onSelect={setSelectedModel} />
-        </div>}
-      </DisclosureRow>
-      {/* DisclosureRow unmounts its children on collapse. Keep the draft mounted until its key changes. */}
-      {status.activeAccountId && <div hidden={!expanded}>
-        <ContextWindow key={`${status.activeAccountId}:${model.id}:${model.contextWindowOverride ?? 'default'}`}
-          copy={copy} accountId={status.activeAccountId} model={model} controller={controller} busy={busy} />
-      </div>}
-    </div>}
+    {status.activeAccountId && <ContextWindow copy={copy} status={status} accountId={status.activeAccountId}
+      controller={controller} busy={busy || Boolean(loading)} />}
   </Section>
 }
 

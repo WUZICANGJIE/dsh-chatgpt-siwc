@@ -75,18 +75,21 @@ test('concurrent reads of the same source share one remote request', async t => 
 test('a status read preserves models refreshed while that read was in flight', async t => {
   const statusRead = deferred()
   const newModels = [{id: 'fixture-new', name: 'Fixture new', verified: true}]
+  const contextWindowOverrides = [{modelId: 'missing', contextWindow: 2048}]
   let calls = 0
   const controller = new SiwcController({
     status() { return ++calls === 1 ? Promise.resolve(value(initial)) : statusRead.promise },
-    async refreshModels() { return value({...initial, models: newModels}) },
+    async refreshModels() { return value({...initial, models: newModels, contextWindowOverrides}) },
   } as unknown as RemoteFace)
   t.after(() => controller.dispose())
   await controller.run('status')
   const readingStatus = controller.run('status')
   await controller.run('refreshModels')
-  statusRead.resolve(value(initial))
+  assert.deepEqual(controller.getSnapshot().status?.contextWindowOverrides, contextWindowOverrides)
+  statusRead.resolve(value({...initial, contextWindowOverrides: []}))
   await readingStatus
   assert.deepEqual(controller.getSnapshot().status?.models, newModels)
+  assert.deepEqual(controller.getSnapshot().status?.contextWindowOverrides, contextWindowOverrides)
 })
 
 test('read errors remain local and a failed mutation still rejects preceding read results', async t => {
@@ -145,4 +148,17 @@ test('an external account status replaces all account fields even when old accou
   await readingStatus
   assert.equal(controller.getSnapshot().status?.activeAccountId, 'fixture-b')
   assert.deepEqual(controller.getSnapshot().status?.models, modelsB)
+})
+
+test('legacy model refresh derives only explicit overrides and drops obsolete rows', async t => {
+  const models = [{id: 'default', name: 'Default', contextWindow: 4096},
+    {id: 'custom', name: 'Custom', contextWindowOverride: 8192}]
+  const controller = new SiwcController({
+    async status() { return value({...initial, contextWindowOverrides: [{modelId: 'missing', contextWindow: 1024}]}) },
+    async refreshModels() { return value({...initial, models}) },
+  } as unknown as RemoteFace)
+  t.after(() => controller.dispose())
+  await controller.run('status')
+  await controller.run('refreshModels')
+  assert.deepEqual(controller.getSnapshot().status?.contextWindowOverrides, [{modelId: 'custom', contextWindow: 8192}])
 })

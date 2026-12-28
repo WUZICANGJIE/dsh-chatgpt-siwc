@@ -53,6 +53,7 @@ const messages: SettingsError[] = [
   {zh: 'ChatGPT 模型目录格式错误。', en: 'The ChatGPT model list is invalid.'},
   {zh: 'ChatGPT 模型目录缺少模型标识。', en: 'The ChatGPT model list is missing a model ID.'},
   {zh: 'ChatGPT 计划用量已达上限，请在 ChatGPT 设置中管理用量。', en: 'Plan limit reached. Manage usage in ChatGPT settings.'},
+  {zh: '上下文窗口设置已变更，请刷新后重试。', en: 'Context window settings changed. Refresh and try again.'},
   {zh: '上下文窗口设置格式错误。', en: 'The context window setting is invalid.'},
 ]
 const byMessage = new Map(messages.map(entry => [entry.zh, entry]))

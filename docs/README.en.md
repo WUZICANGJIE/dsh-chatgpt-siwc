@@ -21,6 +21,8 @@ Restart DSH and reload the page.
 1. On the computer running DSH, open **Plugins → ChatGPT Connector → Settings** and click **Continue with ChatGPT**.
 2. Complete authorization in your system browser. Back in DSH, open the model picker below the composer and choose a ChatGPT model.
 
+Open **Models → Context window** to see the custom lengths saved for this account. Select a model to edit its value, or click **Reset** on its row to restore the default. **Reset all** also clears values for models no longer listed. It leaves other accounts unchanged.
+
 ## What goes to OpenAI?
 
 The connector fetches the model list directly from OpenAI. Model requests can include conversation history, images, instructions and tool results. Background calls such as tool reviews are on by default. You can turn them off in the plugin.

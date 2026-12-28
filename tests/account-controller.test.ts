@@ -24,6 +24,8 @@ function assertJsonValue(value: unknown): void {
 }
 
 class MemoryCredentials implements Pick<CredentialProvider, 'readRecord' | 'modifyRecord'> {
+  writes = 0
+  failWrite = false
   private records = new Map<CredentialKey, string>()
   private transaction: Promise<unknown> = Promise.resolve()
   async readRecord(key: CredentialKey): Promise<CredentialRecord | undefined> {
@@ -35,7 +37,9 @@ class MemoryCredentials implements Pick<CredentialProvider, 'readRecord' | 'modi
       const next = await mutate(await this.readRecord(key))
       if (next !== undefined) {
         if (next.kind === 'grant') assertJsonValue(next.payload)
+        if (this.failWrite) throw new Error('Fixture storage failure')
         this.records.set(key, JSON.stringify(next))
+        this.writes++
       }
       return this.readRecord(key)
     })
@@ -88,11 +92,12 @@ async function fixture(cacheMeasurements?: (number | undefined)[]) {
           ...(cached === undefined ? {} : {input_tokens_details: {cached_tokens: cached}})}}})}\n\n`, {headers: {'content-type': 'text/event-stream'}})
   }
   const auth = new FixtureAuth()
-  const store = new ConnectionStore(new MemoryCredentials(), '/fixture/controller-profile', auth)
+  const credentials = new MemoryCredentials()
+  const store = new ConnectionStore(credentials, '/fixture/controller-profile', auth)
   await store.connect(credential('a'))
   const a = (await store.activeAccountId())!
   const controller = new Controller(store, () => undefined, undefined, auth, async () => {})
-  return {controller, store, auth, signals, a,
+  return {controller, store, credentials, auth, signals, a,
     async close() { await controller.dispose(); globalThis.fetch = originalFetch }}
 }
 
@@ -223,6 +228,131 @@ test('signing out the active account selects another saved connection and its mo
   } finally { await value.close() }
 })
 
+test('status lists all stored context windows for only the active account, even without a catalog', async () => {
+  const value = await fixture()
+  try {
+    const {store, controller, a} = value
+    await store.update(state => { state.contextWindows = {'retired-a': 64000} })
+    const initial = await controller.status()
+    assert.deepEqual(initial.models, [])
+    assert.deepEqual(initial.contextWindowOverrides, [{modelId: 'retired-a', contextWindow: 64000}])
+    await store.connect(credential('b'))
+    assert.deepEqual((await controller.status()).contextWindowOverrides, [])
+    await store.update(state => { state.contextWindows = {'retired-b': 32000} })
+    const switched = await controller.switchAccount(a)
+    assert.deepEqual(switched.contextWindowOverrides, initial.contextWindowOverrides)
+    const saved = await controller.setContextWindow({accountId: a, modelId: 'model-a', contextWindow: 192000})
+    assert.deepEqual(saved.contextWindowOverrides, [
+      {modelId: 'retired-a', contextWindow: 64000}, {modelId: 'model-a', contextWindow: 192000},
+    ])
+  } finally { await value.close() }
+})
+
+test('only an existing override can be reset outside the current model catalog', async () => {
+  const value = await fixture()
+  try {
+    const {controller, store, a} = value
+    await store.update(state => { state.contextWindows = {retired: 64000, 'model-a': 96000} })
+    await controller.refreshModels()
+    const reset = {accountId: a, modelId: 'retired', contextWindow: null}
+    const unavailable = {code: 'SIWC_MODEL_UNAVAILABLE'}
+    await assert.rejects(controller.setContextWindow({...reset, contextWindow: 32000}), unavailable)
+    await assert.rejects(controller.setContextWindow({...reset, modelId: 'constructor'}), unavailable)
+    await assert.rejects(controller.setContextWindow({...reset, accountId: 'another'}), {code: 'SIWC_CONNECTION_CHANGED'})
+    const result = await controller.setContextWindow(reset)
+    assert.deepEqual(result.contextWindowOverrides, [{modelId: 'model-a', contextWindow: 96000}])
+    await assert.rejects(controller.setContextWindow(reset), unavailable)
+    assert.deepEqual((await store.read()).contextWindows, {'model-a': 96000})
+  } finally { await value.close() }
+})
+
+test('clearContextWindows restores defaults in one persisted write for just the active account', async () => {
+  const value = await fixture()
+  try {
+    const {controller, store, a, credentials} = value
+    await store.connect(credential('b'))
+    const b = (await store.activeAccountId())!
+    await store.update(state => { state.contextWindows = {retired: 32000} })
+    await controller.switchAccount(a)
+    await store.update(state => {
+      state.allowBackground = false
+      state.cacheSettings = {ttl: '12h'}
+      state.contextWindows = {retired: 64000}
+    })
+    const saved = await controller.setContextWindow({accountId: a, modelId: 'model-a', contextWindow: 192000})
+    const preparedWindow = async () => (await controller.adapter.prepareCall('chatgpt-siwc', 'model-a')).model.context?.contextWindow
+    assert.equal(await preparedWindow(), 192000)
+    const before = await store.read()
+    const writes = credentials.writes
+    const cleared = await controller.clearContextWindows({accountId: a, expected: [...saved.contextWindowOverrides!].reverse()})
+    assert.equal(credentials.writes, writes + 1)
+    assert.deepEqual(cleared.contextWindowOverrides, [])
+    assert.equal(cleared.models[0].contextWindowOverride, undefined)
+    assert.equal(cleared.models[0].contextWindow, 128000)
+    assert.equal(await preparedWindow(), 128000)
+    assert.equal((await controller.adapter.resolveModel('chatgpt-siwc', 'model-a')).context?.contextWindow, 128000)
+    const reopened = new ConnectionStore(credentials, '/fixture/controller-profile', value.auth)
+    assert.deepEqual(await reopened.read(), {...before, contextWindows: {}})
+    assert.deepEqual((await controller.switchAccount(b)).contextWindowOverrides, [{modelId: 'retired', contextWindow: 32000}])
+  } finally { await value.close() }
+})
+
+test('clearContextWindows rejects stale or duplicate snapshots, including queued edits and account switches', async () => {
+  const value = await fixture()
+  try {
+    const {controller, store, a, credentials} = value
+    await store.connect(credential('b'))
+    const b = (await store.activeAccountId())!
+    const original = {'model-a': 96000, retired: 64000}
+    await store.update(state => { state.contextWindows = original })
+    await controller.switchAccount(a)
+    await store.update(state => { state.contextWindows = original })
+    const expected = (await controller.status()).contextWindowOverrides!
+    const changed = {code: 'SIWC_CONNECTION_CHANGED'}
+    const writes = credentials.writes
+    for (const snapshot of [[], expected.slice(1), [expected[0], expected[0]],
+      [expected[0], {...expected[1], modelId: 'other'}], [...expected, {modelId: 'extra', contextWindow: 32000}]]) {
+      await assert.rejects(controller.clearContextWindows({accountId: a, expected: snapshot}), changed)
+    }
+    assert.equal(credentials.writes, writes)
+    const edit = controller.setContextWindow({accountId: a, modelId: 'model-a', contextWindow: 192000})
+    await assert.rejects(controller.clearContextWindows({accountId: a, expected}), changed)
+    const updated = await edit
+    assert.deepEqual((await store.read()).contextWindows, {...original, 'model-a': 192000})
+    const switching = controller.switchAccount(b)
+    await assert.rejects(controller.clearContextWindows({accountId: a, expected}), changed)
+    await switching
+    assert.deepEqual((await store.read()).contextWindows, original)
+    await controller.signOut()
+    await assert.rejects(controller.clearContextWindows({accountId: b, expected}), changed)
+    await controller.signOut()
+    await assert.rejects(controller.clearContextWindows({accountId: a, expected: updated.contextWindowOverrides!}), changed)
+    assert.deepEqual((await store.read()).contextWindows, {...original, 'model-a': 192000})
+  } finally { await value.close() }
+})
+
+test('clearContextWindows compares inside the storage transaction and never reports a failed commit as success', async () => {
+  const value = await fixture()
+  try {
+    const {controller, store, a, credentials} = value
+    await store.update(state => { state.contextWindows = {retired: 64000} })
+    const expected = (await controller.status()).contextWindowOverrides!
+    // Another writer holds the transaction while the clear is submitted against the old snapshot.
+    const pending = store.update(async state => {
+      await new Promise(resolve => setImmediate(resolve))
+      state.contextWindows.extra = 32000
+    })
+    await assert.rejects(controller.clearContextWindows({accountId: a, expected}), {code: 'SIWC_CONNECTION_CHANGED'})
+    await pending
+    const latest = (await controller.status()).contextWindowOverrides!
+    assert.equal(latest.length, 2)
+    credentials.failWrite = true
+    await assert.rejects(controller.clearContextWindows({accountId: a, expected: latest}), /Fixture storage failure/)
+    assert.deepEqual((await controller.status()).contextWindowOverrides, latest)
+    credentials.failWrite = false
+    assert.deepEqual((await controller.clearContextWindows({accountId: a, expected: latest})).contextWindowOverrides, [])
+  } finally { await value.close() }
+})
 
 test('context window settings persist per account and feed DSH model resolution', async () => {
   const value = await fixture()

@@ -1,4 +1,4 @@
-import type { ContextWindowSetting } from './api/types.js'
+import type { ClearContextWindowsSetting, ContextWindowSetting } from './api/types.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -41,6 +41,7 @@ export default class ChatGPTSiwc {
     ctx.effect(() => () => this.controller.dispose())
   }
   setContextWindow(setting: ContextWindowSetting) { return this.controller.setContextWindow(setting) }
+  clearContextWindows(setting: ClearContextWindowsSetting) { return this.controller.clearContextWindows(setting) }
   status() { return this.controller.status() }
   addAccount() { return this.controller.addAccount() }
   switchAccount(accountId: string) { return this.controller.switchAccount(accountId) }

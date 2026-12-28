@@ -1,8 +1,9 @@
 import { settingsError, transportError, type SettingsError } from './errors.js'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
-import type { SiwcStatus, ContextWindowSetting } from '../api/types.js'
+import type { SiwcStatus, ContextWindowSetting, ContextWindowOverride, ClearContextWindowsSetting } from '../api/types.js'
 
 export interface RemoteFace {
+  clearContextWindows(setting: ClearContextWindowsSetting): Promise<RemoteResult<SiwcStatus>>
   setContextWindow(setting: ContextWindowSetting): Promise<RemoteResult<SiwcStatus>>
   status(): Promise<RemoteResult<SiwcStatus>>
   addAccount(): Promise<RemoteResult<SiwcStatus>>
@@ -16,10 +17,20 @@ export interface RemoteFace {
   setBackgroundAllowed(allowed: boolean): Promise<RemoteResult<SiwcStatus>>
 }
 
-export type ClientStatus = Omit<SiwcStatus, 'error'> & {error?: SettingsError}
+export type ClientStatus = Omit<SiwcStatus, 'error'> & {
+  error?: SettingsError
+  contextWindowOverrides: ContextWindowOverride[]
+}
 
 function clientStatus(status: SiwcStatus): ClientStatus {
-  return {...status, error: status.error === undefined ? undefined : settingsError(status.error)}
+  const contextWindowOverrides = status.contextWindowOverrides ?? status.models.flatMap(({id, contextWindowOverride}) =>
+    contextWindowOverride === undefined ? [] : [{modelId: id, contextWindow: contextWindowOverride}])
+  return {...status, contextWindowOverrides, error: status.error === undefined ? undefined : settingsError(status.error)}
+}
+
+function withCatalog(status: ClientStatus, catalog: ClientStatus): ClientStatus {
+  const {models, contextWindowOverrides, availability, error} = catalog
+  return {...status, models, contextWindowOverrides, availability, error}
 }
 
 export interface ClientSnapshot {
@@ -33,6 +44,7 @@ export interface ClientSnapshot {
 
 type ReadAction = 'status' | 'refreshModels'
 type StatusAction = keyof RemoteFace
+type ActionValue = string | boolean | ContextWindowSetting | ClearContextWindowsSetting
 const pendingField = {status: 'statusPending', refreshModels: 'modelsPending'} as const
 const errorField = {status: 'error', refreshModels: 'modelsError'} as const
 
@@ -54,7 +66,7 @@ export class SiwcController {
     return () => { this.listeners.delete(listener) }
   }
 
-  async run(action: StatusAction, value?: string | boolean | ContextWindowSetting): Promise<void> {
+  async run(action: StatusAction, value?: ActionValue): Promise<void> {
     if (action === 'status' || action === 'refreshModels') return this.read(action)
     if (this.disposed || this.snapshot.pending) return
     this.mutationGeneration++
@@ -109,10 +121,10 @@ export class SiwcController {
     const sameAccount = current && current.activeAccountId === result.activeAccountId && current.authenticated === result.authenticated
     if (current && action !== 'status' && !sameAccount) return current
     if (current && action === 'refreshModels') {
-      status = {...current, models: result.models, availability: result.availability, error: result.error}
+      status = withCatalog(current, result)
       this.modelsRevision++
     } else if (current && sameAccount) {
-      if (this.modelsRevision !== revision) status = {...status, models: current.models, availability: current.availability, error: current.error}
+      if (this.modelsRevision !== revision) status = withCatalog(status, current)
     }
     return status
   }
@@ -130,7 +142,11 @@ export class SiwcController {
     this.listeners.clear()
   }
 
-  private invoke(action: StatusAction, value?: string | boolean | ContextWindowSetting): Promise<RemoteResult<SiwcStatus>> {
+  private invoke(action: StatusAction, value?: ActionValue): Promise<RemoteResult<SiwcStatus>> {
+    if (action === 'clearContextWindows') {
+      if (!value || typeof value !== 'object' || !('expected' in value)) throw new Error('上下文窗口设置格式错误。')
+      return this.remote.clearContextWindows(value)
+    }
     if (action === 'setContextWindow') {
       if (!value || typeof value !== 'object' || !('contextWindow' in value)) throw new Error('上下文窗口设置格式错误。')
       return this.remote.setContextWindow(value)

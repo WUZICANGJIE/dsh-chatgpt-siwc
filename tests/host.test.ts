@@ -6,7 +6,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
-import { Peer } from '@deepseek-ai/dsh-client-connection'
+import { Peer, type Principal } from '@deepseek-ai/dsh-client-connection'
 import {
   CredentialProvider,
   type CredentialKey,
@@ -16,6 +16,7 @@ import {
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import ChatGPTSiwc from '../src/index.js'
+import { ConnectionStore } from '../src/storage/state.js'
 import { REMOTE_NAMESPACE, REMOTE_PACKAGE, statusSchema, TYPERT } from '../src/remote.js'
 
 /** The Host fixture persists synthetic grants through their JSON boundary. */
@@ -83,6 +84,48 @@ async function host(profileDir = '/fixture/dsh/profiles/host-fixture'): Promise<
   return ctx
 }
 
+test('clearContextWindows enforces strict inputs and the same gateway access as setContextWindow', async () => {
+  const ctx = await host()
+  const owner = new Peer(ctx, {principal: {kind: 'owner'}})
+  const guest = new Peer(ctx, {principal: {kind: 'fixture-guest'} as unknown as Principal})
+  const invoke = (method: string, args: Record<string, unknown>, peer = owner) =>
+    ctx.typertGateway.invoke({namespace: REMOTE_NAMESPACE, method, args, peer})
+  try {
+    await ctx.plugin(ChatGPTSiwc)
+    const store = new ConnectionStore(ctx.credentials, ctx.profileContext.dir, {
+      async refresh() { throw new Error('Unexpected refresh') }, async revoke() { throw new Error('Unexpected revoke') },
+    })
+    await store.connect({schemaVersion: 1, issuer: 'https://auth.openai.com', subject: 'fixture',
+      issuedClientId: 'fixture-client', hostId: 'fixture-host', accessToken: 'fixture-access', idToken: 'fixture-id',
+      grantedScopes: [], receivedAt: Date.now(), expiresAt: Date.now() + 3600000})
+    await store.update(state => { state.contextWindows = {retired: 64000} })
+    const accountId = (await store.activeAccountId())!
+    const override = {modelId: 'retired', contextWindow: 64000}
+    const setting = {accountId, expected: [override]}
+    const clear = 'clearContextWindows'
+    const denied = {code: 'remote-access/denied'}
+    await assert.rejects(invoke('setContextWindow', {setting: {accountId, modelId: 'retired', contextWindow: null}}, guest), denied)
+    await assert.rejects(invoke(clear, {setting}, guest), denied)
+    await assert.rejects(invoke(clear, {setting, extra: true}), {code: 'gateway/arguments-invalid'})
+    for (const invalid of [{accountId}, {...setting, accountId: ''}, {...setting, extra: true},
+      {accountId, expected: [override, override]}, {accountId, expected: [{...override, extra: true}]},
+      {accountId, expected: [{...override, modelId: ''}]},
+      ...[null, '1', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map(contextWindow =>
+        ({accountId, expected: [{...override, contextWindow}]})),
+    ]) {
+      await assert.rejects(invoke(clear, {setting: invalid}), {code: 'gateway/input-invalid'})
+    }
+    await assert.rejects(invoke(clear, {setting: {accountId, expected: []}}), {code: 'SIWC_CONNECTION_CHANGED'})
+    assert.deepEqual(statusSchema.parse(await invoke('status', {})).contextWindowOverrides, setting.expected)
+    assert.deepEqual(statusSchema.parse(await invoke(clear, {setting})).contextWindowOverrides, [])
+    assert.deepEqual((await store.read()).contextWindows, {})
+  } finally {
+    await guest.dispose()
+    await owner.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
 test('real Cordis Host registers strict Remote methods and releases routing on disposal', async () => {
   const ctx = await host()
   const peer = new Peer(ctx, { principal: { kind: 'owner' } })
@@ -96,8 +139,8 @@ test('real Cordis Host registers strict Remote methods and releases routing on d
     assert.deepEqual(ctx.typert.getPackage(REMOTE_PACKAGE, 'host')?.model,
       { services: [], events: [], objects: [] })
     assert.deepEqual(ctx.typert.local.list().filter(item => item.namespace === REMOTE_NAMESPACE).map(item => item.method).sort(),
-      ['status', 'setContextWindow', 'beginSignIn', 'addAccount', 'switchAccount', 'removeAccount', 'reauthorizeAccount',
-        'cancelSignIn', 'signOut', 'refreshModels', 'setBackgroundAllowed'].sort())
+      ['status', 'setContextWindow', 'clearContextWindows', 'beginSignIn', 'addAccount', 'switchAccount', 'removeAccount',
+        'reauthorizeAccount', 'cancelSignIn', 'signOut', 'refreshModels', 'setBackgroundAllowed'].sort())
     const descriptor = ctx.typert.local.get(`${REMOTE_NAMESPACE}/status`)
     assert.equal(descriptor?.service, REMOTE_NAMESPACE)
     assert.equal(descriptor?.result.mode, 'strict')
@@ -105,6 +148,12 @@ test('real Cordis Host registers strict Remote methods and releases routing on d
     assert.equal(initial.authenticated, false)
     assert.equal(initial.planEnabled, false)
     assert.deepEqual(initial.models, [])
+    assert.deepEqual(initial.contextWindowOverrides, [])
+    const override = {modelId: 'retired', contextWindow: 64000}
+    assert.ok(statusSchema.safeParse({...initial, contextWindowOverrides: [override]}).success)
+    for (const overrides of [[{...override, accessToken: 'fixture'}], [{...override, contextWindow: null}], [override, override]]) {
+      assert.equal(statusSchema.safeParse({...initial, contextWindowOverrides: overrides}).success, false)
+    }
     assert.equal(initial.allowBackground, true)
 
     await assert.rejects(invoke('status', { accessToken: 'fixture-unknown-field' }))

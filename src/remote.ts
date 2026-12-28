@@ -8,6 +8,9 @@ export const REMOTE_NAMESPACE = 'chatgptSiwc'
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
 const identifier = z.string().min(1).max(512)
+const contextWindowOverrides = z.array(z.strictObject({
+  modelId: identifier, contextWindow: count.positive(),
+})).refine(entries => new Set(entries.map(entry => entry.modelId)).size === entries.length)
 
 /** The Remote result admits only the Host's public connection projection. */
 export const statusSchema: z.ZodType<SiwcStatus> = z.strictObject({
@@ -27,6 +30,7 @@ export const statusSchema: z.ZodType<SiwcStatus> = z.strictObject({
     maxContextWindow: count.positive().optional(),
     contextWindowOverride: count.positive().optional(),
   })),
+  contextWindowOverrides: contextWindowOverrides.optional(),
   allowBackground: z.boolean(),
 })
 
@@ -60,6 +64,9 @@ const descriptors: readonly InvocationDescriptor[] = [
   method('status'),
   method('setContextWindow', {name: 'setting', codec: codec('ContextWindowSetting', z.strictObject({
     accountId: identifier, modelId: identifier, contextWindow: count.positive().nullable(),
+  }))}),
+  method('clearContextWindows', {name: 'setting', codec: codec('ClearContextWindowsSetting', z.strictObject({
+    accountId: identifier, expected: contextWindowOverrides,
   }))}),
   method('beginSignIn'),
   method('addAccount'),
