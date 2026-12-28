@@ -42,15 +42,24 @@ const styles = `
     max-width: 100%;
     margin-inline-start: auto;
   }
-  .siwc-account-actions > span { display: flex; gap: var(--siwc-gap); }
-  .siwc-account-actions .siwc-action { min-width: var(--siwc-button); }
-  .siwc-settings .siwc-slot:not(.siwc-add), .siwc-account-actions .siwc-action:not(.siwc-outline) {
-    border-inline: 0;
-    padding-inline: 0;
-    justify-content: flex-end;
-    text-align: right;
+  .siwc-account-actions .siwc-outline { min-width: var(--siwc-button); }
+  /* Align with Save/Reset without making the whole column clickable. */
+  .siwc-account-actions > span {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: var(--siwc-button);
+    justify-items: end;
+    gap: var(--siwc-gap);
   }
-  .siwc-settings .siwc-slot:not(.siwc-add) { margin-inline-start: auto; }
+  .siwc-settings .siwc-text-action {
+    border-inline: 0;
+    padding-inline: 6px;
+    margin-inline-end: -6px;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  .siwc-account-actions .siwc-text-action { max-width: none; }
+  .siwc-settings .siwc-refresh { margin-inline-start: auto; }
   .siwc-settings .siwc-slot { min-width: min(100%, var(--siwc-slot)); }
   .siwc-settings .siwc-add { height: auto; min-height: 34px; font-size: 13px; }
   /* Paint the native transparent border instead of a second, inset stroke. */
@@ -186,7 +195,7 @@ function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; 
     if (email) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1)
   }
   return <Section title={copy.account} action={
-    <Button className="siwc-action siwc-slot" size="sm" variant="ghost" disabled={busy || refreshing}
+    <Button className="siwc-action siwc-text-action siwc-refresh" size="sm" variant="ghost" disabled={busy || refreshing}
       onClick={() => { void controller.run('status') }}>{refreshing ? copy.refreshing : copy.refresh}</Button>
   }>
     {status.accounts.length > 0 ? <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 12px' }}>
@@ -206,9 +215,9 @@ function Accounts({ copy, status, controller, busy, refreshing }: { copy: Copy; 
               {!current && account.authenticated && <Button className="siwc-action siwc-outline" size="sm" variant="outline" disabled={locked}
                 onClick={() => { setRemoving(undefined); void controller.run('switchAccount', account.id) }}>{copy.switchAccount}</Button>}
               <span>
-                {(!account.authenticated || current || !account.planEnabled) && <Button className="siwc-action" size="sm" variant="ghost" disabled={locked}
+                {(!account.authenticated || current || !account.planEnabled) && <Button className="siwc-action siwc-text-action" size="sm" variant="ghost" disabled={locked}
                   onClick={() => { void controller.run('reauthorizeAccount', account.id) }}>{account.authenticated ? copy.reconnect : copy.signInAgain}</Button>}
-                {account.authenticated && <Button className="siwc-action" size="sm" variant="ghost" disabled={locked}
+                {account.authenticated && <Button className="siwc-action siwc-text-action" size="sm" variant="ghost" disabled={locked}
                   onClick={() => { setRemoving(account.id) }}>{copy.signOut}</Button>}
               </span>
             </div>
@@ -240,7 +249,7 @@ function Models({ copy, status, controller, busy, loading, error }: { copy: Copy
   const [selectedModel, setSelectedModel] = useState('')
   const model = status.models.find(model => model.id === selectedModel) ?? status.models[0]
   return <Section title={copy.models} action={
-    <Button className="siwc-action siwc-slot" size="sm" variant="ghost" disabled={busy || loading || !status.planEnabled}
+    <Button className="siwc-action siwc-text-action siwc-refresh" size="sm" variant="ghost" disabled={busy || loading || !status.planEnabled}
       onClick={() => { void controller.run('refreshModels') }}>{loading ? copy.refreshing : copy.refreshModels}</Button>
   }>
     {error && <p role="status" style={hint}>{error}</p>}

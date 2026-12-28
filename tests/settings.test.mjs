@@ -104,6 +104,31 @@ function click(ui, label) {
   act(() => button.props.onClick())
 }
 
+test('only trailing text actions use compact hit targets, including paired and single account actions', async t => {
+  const ui = await mount(t, {...connected, accounts: [...connected.accounts,
+    {id: 'limited', authenticated: true, planEnabled: false}]})
+  toggle(ui, '上下文窗口')
+  click(ui, '退出登录')
+  // The renderer has no layout engine. Guard the inset and its edge compensation together.
+  const css = ui.byType('style')[0].children[0]
+  const rule = css.match(/\.siwc-settings \.siwc-text-action\s*\{([^}]+)\}/)?.[1] ?? ''
+  const inset = rule.match(/padding-inline:\s*([1-9]\d*px);/)?.[1]
+  assert.ok(inset && rule.includes(`margin-inline-end: -${inset};`))
+  assert.match(rule, /justify-content:\s*center;/)
+  const check = labels => {
+    const actions = ui.byType('button').filter(button => button.props.className?.split(' ').includes('siwc-text-action'))
+    assert.deepEqual(actions.map(button => button.children[0]), labels)
+    for (const button of actions) {
+      assert.equal(button.props.variant, 'ghost')
+      assert.doesNotMatch(button.props.className, /siwc-slot|siwc-outline/)
+      assert.equal(typeof button.props.onClick, 'function')
+    }
+  }
+  check(['刷新', '重新连接', '退出登录', '退出登录', '重新登录', '重新连接', '退出登录', '刷新模型'])
+  await ui.change('en')
+  check(['Refresh', 'Reconnect', 'Sign out', 'Sign out', 'Sign in again', 'Reconnect', 'Sign out', 'Refresh models'])
+})
+
 test('account badges, actions and an open sign-out confirmation switch in place', async t => {
   const ui = await mount(t, connected)
   includes(ui, '账号 active-a', '当前使用', '切换', '重新连接', '退出登录', '需要登录', '重新登录', '添加账号',
