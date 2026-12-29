@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import WebSocket, {WebSocketServer} from 'ws'
 import { createAttemptBudget, ResponsesTransport, type DisconnectDiagnostic, type TransportOptions, type TransportRequest, type TransportDecision, type WireEvent } from '../src/provider/transport/index.js'
 import { authenticatedFetch } from '../src/provider/http.js'
-import { SocketInterrupted } from '../src/provider/transport/socket.js'
+import { socketEvents, SocketInterrupted } from '../src/provider/transport/socket.js'
 
 type Server = Awaited<ReturnType<typeof fixture>>
 const input = [{role: 'user', content: 'hello'}]
@@ -760,4 +760,40 @@ test('handshake succeeding followed by immediate close before any server event i
     assert.equal(secondDecisions[0].mode, 'http-fallback')
     assert.equal(secondDecisions[0].reason, 'ws-cooldown')
   } finally { t.mock.restoreAll(); wire.dispose(); await server.close() }
+})
+
+test('socketEvents tracks queued bytes without re-stringifying received events', async (t) => {
+  const rawEvents: WireEvent[] = Array.from({length: 50}, (_, i) => ({
+    type: 'response.output_text.delta',
+    sequence_number: i + 1,
+    output_index: 0,
+    content_index: 0,
+    delta: `chunk-${i}`,
+  }))
+  rawEvents.push(completed('resp-count-1'))
+  const preEncoded = rawEvents.map(event => Buffer.from(JSON.stringify(event)))
+  const server = new WebSocketServer({port: 0, host: '127.0.0.1'})
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Local server did not start')
+  server.on('connection', socket => {
+    socket.on('message', () => {
+      for (const frame of preEncoded) socket.send(frame)
+    })
+  })
+  const client = new WebSocket(`ws://127.0.0.1:${address.port}`)
+  await once(client, 'open')
+  const spy = t.mock.method(JSON, 'stringify')
+  try {
+    const received = await collect(socketEvents(client, body(), undefined, 30_000))
+    assert.equal(received.length, rawEvents.length)
+    assert.deepEqual(received, rawEvents)
+    // Only the outbound response.create payload should be serialized.
+    assert.equal(spy.mock.callCount(), 1)
+  } finally {
+    t.mock.restoreAll()
+    client.terminate()
+    for (const s of server.clients) s.terminate()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
 })

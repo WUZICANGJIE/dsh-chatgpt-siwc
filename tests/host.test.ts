@@ -69,7 +69,7 @@ async function host(profileDir = '/fixture/dsh/profiles/host-fixture'): Promise<
     name: 'host-fixture', dir: profileDir,
     patchPath: join(profileDir, 'cordis.patch.yml'),
     installAnchor: '/fixture/dsh', cwd: '/fixture/workspace', home: '/fixture/dsh',
-    startedBundles: [], overlays: [], telemetryDisabledEnv: undefined,
+    startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
   })
   ctx.provide('sessions', {
     get: () => undefined,

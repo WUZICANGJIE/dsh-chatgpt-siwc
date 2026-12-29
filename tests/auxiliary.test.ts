@@ -4,15 +4,22 @@ import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmError, ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ChatGPTSiwcAdapter, type ProviderDependencies } from '../src/provider/adapter.js'
 
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface LlmRequestPurposeMap {
+    'session-title': true
+    compaction: true
+    'timeline-report': true
+    'auto-review': true
+  }
+}
+
 const request: GenerateOptions = {
   provider: 'chatgpt-siwc', model: 'catalog-fixture',
   messages: [{ role: 'user', content: [{ type: 'text', text: 'Summarize this' }] }],
 }
 const title = { purpose: 'session-title', maxTokens: 64 } as const
 const compaction = { purpose: 'compaction', maxTokens: 65_536 } as const
-// Newer DSH hosts extend the purpose union shipped in our pinned dev dependency.
-const hostPurpose = (value: string) => value as GenerateOptions['purpose']
-const timeline = { purpose: hostPurpose('timeline-report'), maxTokens: 4096 }
+const timeline = { purpose: 'timeline-report', maxTokens: 4096 } as const
 function completed(text: string) {
   return { type: 'response.completed', response: {
     output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
@@ -67,9 +74,9 @@ test('stream failures log only fixed labels and preserve provider callbacks and 
 
 test('untrusted purpose and error codes cannot reach stderr', async t => {
   const lines = stderr(t)
-  const failure = new LlmError('private message', 'SIWC_PRIVATE_IDENTIFIER')
+  const failure = LlmError.fromFailure({ message: 'private message', code: 'SIWC_PRIVATE_IDENTIFIER' })
   const { adapter } = fixture(t, undefined, { authorize: async () => { throw failure } })
-  await assert.rejects(collect(adapter.stream({ ...request, purpose: hostPurpose('private\nvalue') })), error => error === failure)
+  await assert.rejects(collect(adapter.stream({ ...request, purpose: 'private\nvalue' })), error => error === failure)
   assert.deepEqual(lines, ['[chatgpt-siwc] purpose=other stage=prepare code=UNKNOWN\n'])
 })
 
@@ -132,8 +139,8 @@ test('auxiliary compatibility does not relax other unsupported parameters or ord
   const { adapter, bodies } = fixture(t)
   for (const options of [
     { maxTokens: 64 }, { ...title, stop: ['end'] }, { ...compaction, temperature: 0.5 },
-    { ...timeline, maxTokens: 0 }, { ...timeline, purpose: hostPurpose('other') },
-    { ...timeline, purpose: hostPurpose('auto-review'), temperature: 0 },
+    { ...timeline, maxTokens: 0 }, { ...timeline, purpose: 'other' },
+    { ...timeline, purpose: 'auto-review', temperature: 0 },
     ...[0, -1, 0.5, Infinity, NaN].map(maxTokens => ({ ...title, maxTokens })),
   ]) {
     await assert.rejects(collect(adapter.stream({ ...request, ...options })), { code: 'SIWC_UNSUPPORTED_PARAMETER' })

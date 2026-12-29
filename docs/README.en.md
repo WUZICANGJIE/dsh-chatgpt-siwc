@@ -6,7 +6,7 @@ Use this community plugin to sign in to ChatGPT in [DeepSeek Harness](https://gi
 
 ![The ChatGPT Connector sign-in screen before authorization](images/overview.en.png)
 
-## Install
+## Install (DSH Web 0.4)
 
 If you have `dsh-plugin-chatgpt-siwc` installed, disable it first. The two plugins use the same provider ID but sign in separately.
 
@@ -14,7 +14,7 @@ If you have `dsh-plugin-chatgpt-siwc` installed, disable it first. The two plugi
 dsh plugin --profile web add --ignore-scripts @wuzicangjie/dsh-chatgpt-siwc
 ```
 
-Restart DSH and reload the page.
+Reload DSH Web.
 
 ## Get started
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { LlmError, type ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import { siwcError } from './errors.js'
 
 export interface ToolIdentity { original: string; namespace: string; name: string }
 
@@ -31,7 +32,7 @@ export function projectTools(tools: readonly ToolSchema[] = []) {
   const ordered = [...tools].sort((a, b) => compareNames(a.name, b.name))
   const identities = ordered.map(tool => toolIdentity(tool.name))
   if (new Set(identities.map(tool => tool.original)).size !== tools.length) {
-    throw new LlmError('DSH 工具名必须唯一。', 'SIWC_TOOL_NAME_COLLISION')
+    throw siwcError('DSH 工具名必须唯一。', 'SIWC_TOOL_NAME_COLLISION')
   }
   return {
     identities,
@@ -47,6 +48,6 @@ export function projectTools(tools: readonly ToolSchema[] = []) {
 
 export function resolveTool(identities: readonly ToolIdentity[], name: string, namespace?: string): ToolIdentity {
   const found = identities.find(tool => tool.name === name && tool.namespace === (namespace ?? 'dsh'))
-  if (!found) throw new LlmError('ChatGPT 返回了当前请求未声明的工具。', 'SIWC_UNKNOWN_TOOL')
+  if (!found) throw siwcError('ChatGPT 返回了当前请求未声明的工具。', 'SIWC_UNKNOWN_TOOL')
   return found
 }

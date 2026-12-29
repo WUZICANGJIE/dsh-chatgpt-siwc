@@ -3,6 +3,7 @@ import {
   LlmError, offloadedImageText, projectToolUpdates, requestImageHandleText,
   type GenerateOptions, type ContentBlock, type ImageBlock, type ImageAttachmentAccessResolver, type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
+import { siwcError } from './errors.js'
 import {
   analyzeAssistantReplay, assistantReasoningEffort, emptyReplay,
   type ReplayContext, type ReplayDiagnosticReason, type ReplayDiagnosticStats, type WireItem,
@@ -62,7 +63,7 @@ async function content(
         result.push({ type: 'input_text', text: offloadedImageText(block.attachment, imageAccess?.(block.attachment)) })
         continue
       }
-      if (!image) throw new LlmError('DSH 图片附件服务未就绪。', 'SIWC_IMAGE_UNAVAILABLE')
+      if (!image) throw siwcError('DSH 图片附件服务未就绪。', 'SIWC_IMAGE_UNAVAILABLE')
       result.push({ type: 'input_text', text: requestImageHandleText(block.attachment, block.attachment, imageAccess?.(block.attachment)) })
       result.push({ type: 'input_image', image_url: await image(block, signal) })
     } else if (block.type === 'file') {
@@ -74,7 +75,7 @@ async function content(
   return result
 }
 
-function resolveToolSet(options: GenerateOptions, enhancements?: RequestEnhancements) {
+function resolveToolSet(options: GenerateOptions<string>, enhancements?: RequestEnhancements) {
   const history = options.toolHistory
   if (enhancements?.toolUpdate === 'addition-only' && history) {
     const devIds = new Set(options.messages.flatMap(m => m.role === 'developer' ? [m.id] : []))
@@ -124,7 +125,7 @@ export function auxiliaryLimits(purpose?: string) {
 }
 
 export async function buildRequest(
-  options: GenerateOptions,
+  options: GenerateOptions<string>,
   context: ReplayContext,
   image?: ResolveImage,
   imageAccess?: ImageAttachmentAccessResolver,
@@ -132,13 +133,13 @@ export async function buildRequest(
 ): Promise<RequestProjection> {
   // DSH auto-review supplies zero even for providers using server-managed sampling.
   if (options.temperature !== undefined && options.temperature !== 0) {
-    throw new LlmError('ChatGPT SIWC 使用服务端采样设置，不支持自定义 temperature。', 'SIWC_UNSUPPORTED_PARAMETER')
+    throw siwcError('ChatGPT SIWC 使用服务端采样设置，不支持自定义 temperature。', 'SIWC_UNSUPPORTED_PARAMETER')
   }
   const limits = auxiliaryLimits(options.purpose)
   if (options.maxTokens !== undefined && (!limits || !Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) {
-    throw new LlmError('ChatGPT SIWC 当前不支持 maxTokens。', 'SIWC_UNSUPPORTED_PARAMETER')
+    throw siwcError('ChatGPT SIWC 当前不支持 maxTokens。', 'SIWC_UNSUPPORTED_PARAMETER')
   }
-  if (options.stop !== undefined) throw new LlmError('ChatGPT SIWC 当前不支持 stop。', 'SIWC_UNSUPPORTED_PARAMETER')
+  if (options.stop !== undefined) throw siwcError('ChatGPT SIWC 当前不支持 stop。', 'SIWC_UNSUPPORTED_PARAMETER')
   const { messages, tools, identities, useToolAdditions } = resolveToolSet(options, enhancements)
   const input: WireItem[] = []
   let totalBlocks = 0

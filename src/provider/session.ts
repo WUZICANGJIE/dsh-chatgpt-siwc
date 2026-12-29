@@ -12,7 +12,7 @@ export function resolveReplayScope(
 }
 
 /** Session identity survives process/token renewal and A→B→A switches; independent one-shots never share a lane. */
-export function requestSessionId(scope: string, replayScopeOrConnectionId: string, options: GenerateOptions): string {
+export function requestSessionId(scope: string, replayScopeOrConnectionId: string, options: GenerateOptions<string>): string {
   return createHash('sha256').update(JSON.stringify([
     'dsh-siwc-session-v1', scope, replayScopeOrConnectionId, options.sessionId ?? randomUUID(),
     options.model, options.purpose ?? 'conversation',

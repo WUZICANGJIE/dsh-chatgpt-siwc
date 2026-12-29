@@ -65,6 +65,6 @@ test('built client mounts the real remote namespace before registering its login
     assert.ok(calls.includes('chatgptSiwc/beginSignIn'))
     await mounted.dispose()
     assert.equal(entries.size, 0)
-    assert.equal(ctx.get('remote.chatgptSiwc'), undefined)
+    assert.equal(ctx.get('remote:chatgptSiwc'), undefined)
   } finally { await ctx.fiber.dispose() }
 })

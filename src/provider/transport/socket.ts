@@ -1,5 +1,6 @@
 import WebSocket from 'ws'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError, type BuiltinLlmFailureCode } from '@deepseek-ai/dsh-llm'
+import { siwcError } from '../errors.js'
 import { classifyWireEvent } from '../events.js'
 import type { DisconnectCause, DisconnectDiagnostic, WireEvent } from './types.js'
 
@@ -15,7 +16,7 @@ function validSequence(value: unknown): value is number {
 
 export class SocketInterrupted extends LlmError {
   constructor(readonly disconnect?: DisconnectDiagnostic) {
-    super('ChatGPT WebSocket 连接中断。', 'SIWC_SOCKET_INTERRUPTED')
+    super('ChatGPT WebSocket 连接中断。', 'SIWC_SOCKET_INTERRUPTED' as BuiltinLlmFailureCode)
   }
 }
 const protectedSockets = new WeakSet<WebSocket>()
@@ -162,7 +163,7 @@ export async function connectSocket(headers: Record<string, string>, signal?: Ab
 /** Listeners are installed before send so the first event cannot be lost. */
 export async function* socketEvents(socket: WebSocket, body: Record<string, unknown>, signal: AbortSignal | undefined,
   timeoutMs: number): AsyncGenerator<WireEvent> {
-  const events: WireEvent[] = []
+  const events: {event: WireEvent; bytes: number}[] = []
   let failure: unknown
   let fatal = false
   let wake: (() => void) | undefined
@@ -190,7 +191,7 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
   }
   const socketError = (error: Error & {code?: string}) => {
     if (error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
-      stop(new LlmError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true)
+      stop(siwcError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true)
     } else fail('socket-error')
   }
   const socketClose = (code: number) => {
@@ -202,14 +203,15 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
     if (fatal) return
     timer.refresh()
     const text = raw.toString()
-    queuedBytes += Buffer.byteLength(text)
-    if (queuedBytes > 16 * 1024 * 1024) { stop(new LlmError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true); return }
+    const bytes = Buffer.isBuffer(raw) ? raw.byteLength : Buffer.byteLength(text)
+    queuedBytes += bytes
+    if (queuedBytes > 16 * 1024 * 1024) { stop(siwcError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true); return }
     try {
       const event: unknown = JSON.parse(text)
       if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error()
-      events.push(event as WireEvent)
+      events.push({event: event as WireEvent, bytes})
       notify()
-    } catch { stop(new LlmError('ChatGPT WebSocket 事件格式错误。', 'SIWC_INVALID_STREAM'), true) }
+    } catch { stop(siwcError('ChatGPT WebSocket 事件格式错误。', 'SIWC_INVALID_STREAM'), true) }
   }
   socket.on('message', message)
   socket.on('error', socketError)
@@ -223,16 +225,17 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
     while (true) {
       signal?.throwIfAborted()
       if (fatal) throw failure
-      const event = events.shift()
-      if (!event) {
+      const next = events.shift()
+      if (!next) {
         if (failure) throw failure instanceof SocketInterrupted ? buildInterrupt(failure.disconnect?.cause) : failure
         await new Promise<void>(resolve => { wake = resolve })
         continue
       }
+      const {event, bytes} = next
       eventCount++
       if (validEventType(event.type)) lastEventType = event.type
       lastEventSequence = validSequence(event.sequence_number) ? event.sequence_number : eventCount
-      queuedBytes = Math.max(0, queuedBytes - Buffer.byteLength(JSON.stringify(event)))
+      queuedBytes = Math.max(0, queuedBytes - bytes)
       yield event
       if (classifyWireEvent(event).terminal) return
     }

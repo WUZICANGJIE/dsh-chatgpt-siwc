@@ -26,6 +26,16 @@ export class SessionPool {
     }
   }
   get currentNetworkEpoch(): number { return this.networkEpoch }
+  baselineResponseId(key: string): string | undefined {
+    if (this.closed) return undefined
+    for (const session of this.sessions) {
+      if (session.key === key && !session.active && !session.stale && !session.retireRequested &&
+        session.socket?.readyState === WebSocket.OPEN && session.baseline) {
+        return session.baseline.responseId
+      }
+    }
+    return undefined
+  }
   socketAge(session: Session): {wallAge: number; monoAge: number; effectiveAge: number; skewed: boolean} | undefined {
     if (session.openedAt === undefined) return undefined
     const wallAge = elapsed(session.openedAt)

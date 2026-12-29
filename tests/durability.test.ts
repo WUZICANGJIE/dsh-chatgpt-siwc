@@ -1,9 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { createAssistantMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { confirmedResponses } from '../src/provider/durability.js'
+
+class MemorySessionData extends SessionDataService {
+  protected async createData(header: SessionHeader) {
+    return new ArraySessionData(checkSessionLog(header.id, header, undefined, undefined, 'snapshot'), this)
+  }
+  async open(): Promise<never> { throw new Error('Unused in durability fixture') }
+}
+
+async function createSession(ctx: Context, id: string) {
+  const data = await ctx.sessionData.create(SessionId(id))
+  const session = ctx.sessions.prepare(data, { mode: 'create' })
+  ctx.sessions.enter(session)
+  ctx.sessions.announce(session)
+  return session
+}
 
 const replayContext = { connectionId: 'fixture-registration', model: 'fixture-model', sessionId: 'fixture-wire-session' }
 const message = () => createAssistantMessage({ content: [{type: 'text', text: 'saved output'}],
@@ -12,8 +29,9 @@ const message = () => createAssistantMessage({ content: [{type: 'text', text: 's
 
 async function setup() {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionStore)
-  const session = ctx.sessions.create(SessionId('durability-fixture'))
+  const session = await createSession(ctx, 'durability-fixture')
   const assistant = message()
   session.append('assistant/message', {turn: 1, step: 1, message: assistant, stream: []}, {surfaceOp: 'append'})
   const options: GenerateOptions = {provider: 'chatgpt-siwc', model: replayContext.model, sessionId: session.id, messages: [assistant]}
@@ -78,11 +96,12 @@ test('durability diagnostics distinguish absent candidates, failed flush and cha
 
 test('durability supports v3 replayScope/wireSessionId, candidateResponseIds filtering, and WeakMap serialization caching', async () => {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionStore)
   let flushCalls = 0
   ctx.on('session/flush', () => { flushCalls++ })
   try {
-    const session = ctx.sessions.create(SessionId('durability-v3-fixture'))
+    const session = await createSession(ctx, 'durability-v3-fixture')
     let contentReads = 0
     const v3Context = {
       connectionId: 'acct-a:1',
@@ -149,6 +168,35 @@ test('durability supports v3 replayScope/wireSessionId, candidateResponseIds fil
     assert.deepEqual([...allSecondRun], ['resp-v3-1', 'resp-v3-2'])
     assert.equal(contentReads, readsAfterFirst)
   } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('confirmedResponses skips JSON serialization for unmodified reference-equal session messages', async (t) => {
+  const {ctx, session} = await setup()
+  ctx.on('session/flush', () => {})
+  try {
+    for (let i = 1; i < 20; i++) {
+      const next = createAssistantMessage({
+        content: [{type: 'text', text: `saved output ${i}`}],
+        source: {
+          provider: 'chatgpt-siwc',
+          model: replayContext.model,
+          replayState: {response: {...replayContext, version: 3, responseId: `response-fixture-${i}`}, blocks: []},
+        },
+      })
+      session.append('assistant/message', {turn: i + 1, step: 1, message: next, stream: []}, {surfaceOp: 'append'})
+    }
+    const messages = session.deriveMessages()
+    const options: GenerateOptions = {
+      provider: 'chatgpt-siwc', model: replayContext.model, sessionId: session.id, messages,
+    }
+    const spy = t.mock.method(JSON, 'stringify')
+    const confirmed = await confirmedResponses(ctx.sessions, options, replayContext)
+    assert.equal(confirmed.size, 20)
+    assert.equal(spy.mock.callCount(), 0)
+  } finally {
+    t.mock.restoreAll()
     await ctx.fiber.dispose()
   }
 })

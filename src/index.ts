@@ -18,8 +18,6 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export default class ChatGPTSiwc {
-  // These direct methods need no invocation context. Keep the host Context off the
-  // receiver: a profile-local Typert 0.2 would otherwise access Cordis 4.2's removed ctx.root.
   readonly typertRemote = bindTypertRemote(this, REMOTE_NAMESPACE)
   static inject = ['llm', 'credentials', 'typert', 'sessions', 'attachments', 'profileContext']
   private readonly controller: Controller
@@ -33,7 +31,8 @@ export default class ChatGPTSiwc {
       }, auth, undefined, ref => resolveImageAttachmentAccess(ctx.attachments,
         hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath), ref), {
         sessionScope: ctx.profileContext.dir,
-        confirmedResponses: (options, context, observe) => confirmedResponses(ctx.sessions, options, context, observe),
+        confirmedResponses: (options, context, observe, candidateResponseIds) =>
+          confirmedResponses(ctx.sessions, options, context, observe, candidateResponseIds),
       })
     ctx.provide(REMOTE_NAMESPACE, this)
     ctx.typert.register(TYPERT)

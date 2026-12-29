@@ -37,16 +37,19 @@ export interface DurabilityDiagnostic {
 /** A returned ID is backed by the current DSH surface AND a completed durability barrier. */
 export async function confirmedResponses(
   store: Pick<SessionStore, 'get' | 'flush'>,
-  options: GenerateOptions,
+  options: GenerateOptions<string>,
   context: ReplayContext,
   observe?: (value: DurabilityDiagnostic) => void,
   candidateResponseIds?: ReadonlySet<string>,
 ): Promise<ReadonlySet<string>> {
-  const candidates = options.messages.filter((message): message is Message => {
-    if (message.role !== 'assistant') return false
+  const candidates: { message: Message; id: string }[] = []
+  for (const message of options.messages) {
+    if (message.role !== 'assistant') continue
     const id = responseId(message, context)
-    return id !== undefined && (!candidateResponseIds || candidateResponseIds.has(id))
-  })
+    if (id !== undefined && (!candidateResponseIds || candidateResponseIds.has(id))) {
+      candidates.push({ message, id })
+    }
+  }
   const result = new Set<string>()
   const finish = (reason: DurabilityDiagnostic['reason']) => {
     try { observe?.({ reason, candidates: candidates.length, confirmed: result.size }) } catch { /* Observation is independent of persistence. */ }
@@ -60,13 +63,26 @@ export async function confirmedResponses(
     if (!await store.flush(session)) return finish('flush-failed')
   } catch (error) { finish('error'); throw error }
   options.signal?.throwIfAborted()
-  const surface = new Map(session.deriveMessages().map(message => [message.id, message]))
-  for (const message of candidates) {
-    const durable = surface.get(message.id)
+  const derived = session.deriveMessages()
+  let surface: Map<Message['id'], Message> | undefined
+  if (candidates.length > 1) {
+    surface = new Map()
+    for (const message of derived) surface.set(message.id, message)
+  }
+  for (const { message, id } of candidates) {
+    let durable: Message | undefined
+    if (surface) durable = surface.get(message.id)
+    else {
+      for (let i = derived.length - 1; i >= 0; i--) {
+        if (derived[i].id === message.id) { durable = derived[i]; break }
+      }
+    }
     if (durable?.role !== 'assistant' || message.role !== 'assistant') continue
-    if (memoizedJson(durable.content) !== memoizedJson(message.content) ||
-      memoizedJson(durable.source) !== memoizedJson(message.source)) continue
-    result.add(responseId(message, context)!)
+    if (durable !== message && (
+      (durable.content !== message.content && memoizedJson(durable.content) !== memoizedJson(message.content)) ||
+      (durable.source !== message.source && memoizedJson(durable.source) !== memoizedJson(message.source))
+    )) continue
+    result.add(id)
   }
   return finish(result.size === candidates.length ? 'confirmed' : 'history-mismatch')
 }

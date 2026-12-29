@@ -7,12 +7,16 @@ import { SiwcController, type RemoteFace } from './controller.js'
 import { settingsLocale } from './locale.js'
 import { Settings } from './Settings.js'
 
+declare module '@deepseek-ai/cordis' {
+  interface Context { 'remote:chatgptSiwc': RemoteFace }
+}
+
 export const inject = ['slots', 'remote']
 
 export async function apply(ctx: Context): Promise<void> {
   await ctx.remote.$mount(contribution)
-  await ctx.inject(['remote.chatgptSiwc'], ctx => {
-    const controller = new SiwcController((ctx.remote as unknown as { chatgptSiwc: RemoteFace }).chatgptSiwc)
+  await ctx.inject(['remote:chatgptSiwc'], ctx => {
+    const controller = new SiwcController(ctx['remote:chatgptSiwc'])
     ctx.effect(() => () => controller.dispose())
     ctx.slots.inject('plugins.bundle.config', () => {
       const locale = settingsLocale(ctx.get('locale'))

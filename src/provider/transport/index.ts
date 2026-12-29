@@ -16,6 +16,12 @@ function fingerprint(value: unknown): string {
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)
   return createHash('sha256').update(stable).digest('hex')
 }
+function sessionKey(connectionId: string, sessionId: string, accessToken: string, credentialGeneration?: number) {
+  const group = fingerprint([connectionId, sessionId])
+  const credential = fingerprint(accessToken)
+  const key = fingerprint([group, credential, ...(credentialGeneration === undefined ? [] : [credentialGeneration])])
+  return {group, credential, key}
+}
 function fullBody(body: Record<string, unknown>): Record<string, unknown> {
   const {stream: _stream, background: _background, previous_response_id: _previous, ...rest} = body
   return {...rest, store: false}
@@ -76,6 +82,9 @@ export class ResponsesTransport {
   dispose(): void { this.lifetime.abort(); this.pool.dispose() }
   invalidate(connectionId?: string): void { this.pool.invalidate(connectionId) }
   notifyNetworkChange(): void { this.pool.notifyNetworkChange(); this.cooldownUntil = 0 }
+  baselineResponseId(connectionId: string, sessionId: string, accessToken: string, credentialGeneration?: number): string | undefined {
+    return this.pool.baselineResponseId(sessionKey(connectionId, sessionId, accessToken, credentialGeneration).key)
+  }
   private recordCooldownFailure(): void {
     this.consecutiveFailures++
     const base = this.options.cooldownBaseMs ?? 30_000
@@ -87,9 +96,7 @@ export class ResponsesTransport {
     const signal = AbortSignal.any([this.lifetime.signal, ...(request.signal ? [request.signal] : [])])
     signal.throwIfAborted()
     const budget = request.budget ?? createAttemptBudget()
-    const group = fingerprint([request.connectionId, request.sessionId])
-    const credential = fingerprint(request.accessToken)
-    const key = fingerprint([group, credential, ...(request.credentialGeneration === undefined ? [] : [request.credentialGeneration])])
+    const {group, credential, key} = sessionKey(request.connectionId, request.sessionId, request.accessToken, request.credentialGeneration)
     const session = this.pool.acquire(key, group, request.connectionId, credential, request.sessionKind, request.credentialGeneration)
     const headers = {...this.options.headers, authorization: `Bearer ${request.accessToken}`, 'session-id': request.sessionId}
     let completed = false, observed = false, probing = false, handshakeSucceeded = false, attemptEvents = 0

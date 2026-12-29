@@ -1,4 +1,8 @@
-import { LlmError, ProviderRequestId } from '@deepseek-ai/dsh-llm'
+import { LlmError, ProviderRequestId, type BuiltinLlmFailureCode } from '@deepseek-ai/dsh-llm'
+
+export function siwcError(message: string, code: string): LlmError {
+  return LlmError.fromFailure({ message, code })
+}
 
 export class ProviderError extends LlmError {
   constructor(
@@ -14,7 +18,7 @@ export class ProviderError extends LlmError {
     const message = quota
       ? 'ChatGPT 计划用量已达上限，请在 ChatGPT 设置中管理用量。'
       : `ChatGPT 请求失败（${providerCode}${param ? `，字段 ${param}` : ''}）。`
-    super(message, code, {
+    super(message, code as BuiltinLlmFailureCode, {
       status,
       requestId: requestId ? ProviderRequestId(requestId) : undefined,
       providerRetryAfterMs: retryAfterMs,

@@ -16,7 +16,7 @@ const model = 'fixture-model'
 const initial = { role: 'user' as const, content: [{ type: 'text' as const, text: 'hello' }] }
 const followup = { role: 'user' as const, content: [{ type: 'text' as const, text: 'continue' }] }
 const connection: ProviderConnection = { id: 'fixture-registration:1', accessToken: 'synthetic-access' }
-const options = (extra: Partial<GenerateOptions> = {}): GenerateOptions => ({
+const options = (extra: Partial<GenerateOptions<string>> = {}): GenerateOptions<string> => ({
   provider: 'chatgpt-siwc', model, sessionId: SessionId('fixture-session'), messages: [initial], ...extra,
 })
 function output(id: string): Wire[] {
@@ -262,4 +262,49 @@ test('adapter forwards normalized protocol usage once without local recording', 
     ])
     assert.equal(chunks.at(-1)?.type, 'finish')
   } finally { adapter.dispose() }
+})
+
+test('adapter skips durability flush when cold and scopes confirmation to the active socket baseline', async () => {
+  const server = await fixture()
+  let durable: Message[] = []
+  let flushes = 0
+  const requestedCandidates: (readonly string[] | undefined)[] = []
+  const storage = {
+    get: () => ({ deriveMessages: () => durable }),
+    flush: async () => { flushes++; return true },
+  } as unknown as Pick<SessionStore, 'get' | 'flush'>
+  const adapter = new ChatGPTSiwcAdapter(dependencies({
+    socketFactory: server.socketFactory,
+    confirmedResponses: (request, context, observe, candidateResponseIds) => {
+      requestedCandidates.push(candidateResponseIds ? [...candidateResponseIds] : undefined)
+      return confirmedResponses(storage, request, context, observe, candidateResponseIds)
+    },
+  }))
+  try {
+    const first = await assembled(adapter)
+    const baseResponse = (first.source.replayState as { response: Record<string, unknown>; blocks: unknown[] }).response
+    const baseBlocks = (first.source.replayState as { response: Record<string, unknown>; blocks: unknown[] }).blocks
+    const history: Message[] = Array.from({ length: 10 }, (_, i) => createAssistantMessage({
+      content: [{ type: 'text', text: `history-${i}` }],
+      source: {
+        provider: 'chatgpt-siwc',
+        model,
+        replayState: { response: { ...baseResponse, responseId: `old-resp-${i}` }, blocks: baseBlocks },
+      },
+    }))
+    // Disconnect socket to simulate cold restart with existing assistant history.
+    adapter.resetConnections()
+    durable = [...history]
+    const coldMessages = [...history, followup]
+    const coldReply = await assembled(adapter, options({ messages: coldMessages }))
+    assert.equal(flushes, 0)
+    assert.equal(requestedCandidates.length, 0)
+
+    // Warm turn only needs confirmation for the active socket's single baseline response.
+    durable = [...history, coldReply]
+    await assembled(adapter, options({ messages: [...coldMessages, coldReply, followup] }))
+    assert.equal(flushes, 1)
+    assert.deepEqual(requestedCandidates, [['response-2']])
+    assert.equal(server.messages.at(-1)?.previous_response_id, 'response-2')
+  } finally { adapter.dispose(); await server.close() }
 })

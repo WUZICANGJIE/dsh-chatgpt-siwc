@@ -1,4 +1,4 @@
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { siwcError } from './errors.js'
 import type { ProviderConnection } from './adapter.js'
 import type { AttemptBudget } from './transport/types.js'
 
@@ -25,7 +25,7 @@ export async function authenticatedFetch(
   const rejected = headers.get('authorization')?.replace(/^Bearer /, '')
   const connection = await renew(init?.signal ?? undefined, rejected)
   if (connection.id !== connectionId) {
-    throw new LlmError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
+    throw siwcError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
   }
   init?.signal?.throwIfAborted()
   headers.set('authorization', `Bearer ${connection.accessToken}`)

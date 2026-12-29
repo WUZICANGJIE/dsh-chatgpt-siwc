@@ -2,7 +2,7 @@ import { LlmError, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { AuthError, SiwcAuth, type SignInAttempt } from '../auth/index.js'
 import { ChatGPTSiwcAdapter, type ProviderConnection, type ProviderDependencies } from '../provider/adapter.js'
 import { CAPABILITY_PROJECTION_VERSION, CapabilityRegistry } from '../provider/capabilities.js'
-import { ProviderError } from '../provider/errors.js'
+import { ProviderError, siwcError } from '../provider/errors.js'
 import { ConnectionStore, connectionId, deriveReplayScope, type StoredState } from '../storage/state.js'
 import { authorizeCall, type SessionLineage } from '../policy/authorize.js'
 import { openSignIn } from './browser.js'
@@ -60,7 +60,7 @@ export class Controller implements SiwcRemote {
       contextWindow: async (connection, model) => {
         connection.signal?.throwIfAborted()
         const state = await this.readState()
-        if (connection.id !== connectionId(state)) throw new LlmError('ChatGPT 连接已变更。', 'SIWC_CONNECTION_CHANGED')
+        if (connection.id !== connectionId(state)) throw siwcError('ChatGPT 连接已变更。', 'SIWC_CONNECTION_CHANGED')
         return Object.hasOwn(state.contextWindows, model.id) ? state.contextWindows[model.id] : undefined
       },
       ...runtime,
@@ -84,11 +84,11 @@ export class Controller implements SiwcRemote {
     this.capabilities.hydrate(value.replayScope, value.capabilities)
     return { ...value, signal: combined }
   }
-  private async authorize(options: GenerateOptions, connection: ProviderConnection): Promise<void> {
+  private async authorize(options: GenerateOptions<string>, connection: ProviderConnection): Promise<void> {
     connection.signal?.throwIfAborted()
     const state = await this.readState()
     if (!state.credential || connection.id !== connectionId(state)) {
-      throw new LlmError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
+      throw siwcError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
     }
     authorizeCall(state, options)
   }
@@ -252,7 +252,7 @@ export class Controller implements SiwcRemote {
     return this.serial(async () => {
       await this.store.update(state => {
         if (state.accountId !== accountId || !state.credential) {
-          throw new LlmError('当前账号已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
+          throw siwcError('当前账号已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
         }
         mutate(state, connectionId(state))
       })
@@ -264,11 +264,11 @@ export class Controller implements SiwcRemote {
       const model = this.adapter.cachedModels(connection)?.find(model => model.id === modelId)
       const resettingStored = value === null && Object.hasOwn(state.contextWindows, modelId)
       if (!model && !resettingStored) {
-        throw new LlmError('请先刷新模型目录并选择模型。', 'SIWC_MODEL_UNAVAILABLE')
+        throw siwcError('请先刷新模型目录并选择模型。', 'SIWC_MODEL_UNAVAILABLE')
       }
       if (value !== null && (!Number.isSafeInteger(value) || value <= 0 ||
         (model?.maxContextWindow !== undefined && value > model.maxContextWindow))) {
-        throw new LlmError('上下文窗口须为正整数，且不超过服务端提供的最大值。', 'SIWC_INVALID_CONTEXT_WINDOW')
+        throw siwcError('上下文窗口须为正整数，且不超过服务端提供的最大值。', 'SIWC_INVALID_CONTEXT_WINDOW')
       }
       if (value === null) delete state.contextWindows[modelId]
       else state.contextWindows = {...state.contextWindows, [modelId]: value}
@@ -280,7 +280,7 @@ export class Controller implements SiwcRemote {
       const current = Object.entries(state.contextWindows)
       if (snapshot.size !== expected.length || snapshot.size !== current.length ||
         current.some(([id, value]) => snapshot.get(id) !== value)) {
-        throw new LlmError('上下文窗口设置已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
+        throw siwcError('上下文窗口设置已变更，请刷新后重试。', 'SIWC_CONNECTION_CHANGED')
       }
       state.contextWindows = {}
     })

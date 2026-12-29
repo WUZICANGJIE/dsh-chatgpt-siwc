@@ -6,7 +6,7 @@
 
 ![ChatGPT 连接器的登录入口，尚未登录](https://raw.githubusercontent.com/WUZICANGJIE/dsh-chatgpt-siwc/main/docs/images/overview.png)
 
-## 安装
+## 安装（DSH Web 0.4）
 
 这是社区维护的分支。如果已安装 `dsh-plugin-chatgpt-siwc`，请先停用它。两个插件使用同一个提供方标识，但不共用登录状态。
 
@@ -14,7 +14,7 @@
 dsh plugin --profile web add --ignore-scripts @wuzicangjie/dsh-chatgpt-siwc
 ```
 
-重启 DSH，刷新网页。
+刷新 DSH 网页。
 
 ## 开始使用
 

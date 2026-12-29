@@ -1,8 +1,7 @@
-import { LlmError } from '@deepseek-ai/dsh-llm'
-import { providerError } from './errors.js'
+import { providerError, siwcError } from './errors.js'
 
 export async function* readResponseEvents(response: Response, signal?: AbortSignal) {
-  if (!response.body) throw new LlmError('ChatGPT 响应缺少流。', 'SIWC_INVALID_STREAM')
+  if (!response.body) throw siwcError('ChatGPT 响应缺少流。', 'SIWC_INVALID_STREAM')
   for await (const event of readEvents(response.body, signal)) {
     if (event.type === 'error' || event.type === 'response.failed') {
       const failure = event.type === 'error' ? event : (event.response as Record<string, unknown> | undefined)?.error
@@ -26,7 +25,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
       const next = await reader.read()
       const chunk = decoder.decode(next.value, { stream: !next.done })
       if (partial.length + chunk.length + dataSize > 8 * 1024 * 1024) {
-        throw new LlmError('ChatGPT SSE 事件超过大小限制。', 'SIWC_INVALID_STREAM')
+        throw siwcError('ChatGPT SSE 事件超过大小限制。', 'SIWC_INVALID_STREAM')
       }
       let start = 0
       let newline: number
@@ -46,9 +45,9 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
         if (payload === '[DONE]') continue
         let event: unknown
         try { event = JSON.parse(payload) } catch {
-          throw new LlmError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
+          throw siwcError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
         }
-        if (!event || typeof event !== 'object') throw new LlmError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
+        if (!event || typeof event !== 'object') throw siwcError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
         yield event as Record<string, unknown>
       }
       partial += chunk.slice(start)

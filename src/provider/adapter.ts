@@ -6,7 +6,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { CapabilityRegistry, requestCapabilityProbes, type CapabilityProbe, type CapabilityStatus, type ProviderCapability } from './capabilities.js'
 import { fetchCatalog, type CatalogModel } from './catalog.js'
-import { checkResponse, ProviderError } from './errors.js'
+import { checkResponse, ProviderError, siwcError } from './errors.js'
 import { auxiliaryLimits, buildRequest, type RequestEnhancements, type ResolveImage } from './request.js'
 import { parseEvents } from './stream.js'
 import { readResponseEvents } from './sse.js'
@@ -24,19 +24,24 @@ export interface ProviderConnection {
 
 export interface ProviderDependencies {
   connection(signal?: AbortSignal, rejectedAccessToken?: string): Promise<ProviderConnection>
-  authorize(options: GenerateOptions, connection: ProviderConnection): Promise<void>
+  authorize(options: GenerateOptions<string>, connection: ProviderConnection): Promise<void>
   image?: ResolveImage
   imageAccess?: ImageAttachmentAccessResolver
   contextWindow?(connection: ProviderConnection, model: CatalogModel): Promise<number | undefined>
-  sessionKind?(options: GenerateOptions): 'conversation' | 'subagent' | 'other'
+  sessionKind?(options: GenerateOptions<string>): 'conversation' | 'subagent' | 'other'
   onSuccess?(connection: ProviderConnection): void
   onError?(error: ProviderError, connection: ProviderConnection): void
-  enhancements?: RequestEnhancements | ((options: GenerateOptions, connection: ProviderConnection) => RequestEnhancements | undefined)
+  enhancements?: RequestEnhancements | ((options: GenerateOptions<string>, connection: ProviderConnection) => RequestEnhancements | undefined)
   capabilities?: CapabilityRegistry
   onCapability?(model: string, capability: ProviderCapability, status: CapabilityStatus, connection: ProviderConnection): void | Promise<void>
   fetch?: typeof fetch
   sessionScope?: string
-  confirmedResponses?(options: GenerateOptions, context: ReplayContext, observe?: (value: DurabilityDiagnostic) => void): Promise<ReadonlySet<string>>
+  confirmedResponses?(
+    options: GenerateOptions<string>,
+    context: ReplayContext,
+    observe?: (value: DurabilityDiagnostic) => void,
+    candidateResponseIds?: ReadonlySet<string>,
+  ): Promise<ReadonlySet<string>>
   websocket?: boolean
   socketFactory?: SocketFactory
 }
@@ -58,7 +63,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     })
   }
 
-  override providerInfo(provider: string) { return { id: provider, name: 'ChatGPT', description: '正在使用 ChatGPT 计划' } }
+  override providerInfo(provider: string) { return { id: provider, name: 'ChatGPT' } }
   override providerRetryPolicy() {
     const policy = resolveRetryPolicy(undefined, 'chatgpt-siwc.retryPolicy')
     if (policy.mode !== 'normal') return policy
@@ -99,11 +104,11 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     const connection = await this.dependencies.connection(signal)
     return {
       model: await this.resolve(connection, provider, model, signal),
-      stream: (options: GenerateOptions) => this.streamConnection(options, connection),
+      stream: (options: GenerateOptions<string>) => this.streamConnection(options, connection),
     }
   }
 
-  override async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
+  override async *stream(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
     yield* this.streamConnection(options)
   }
 
@@ -119,12 +124,12 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
 
   private async resolve(connection: ProviderConnection, provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const selected = (await this.catalog(connection, false, signal)).find(item => item.id === model)
-    if (!selected) throw new LlmError('该模型当前未列入 ChatGPT 账号目录，请刷新模型列表。', 'SIWC_MODEL_UNAVAILABLE')
+    if (!selected) throw siwcError('该模型当前未列入 ChatGPT 账号目录，请刷新模型列表。', 'SIWC_MODEL_UNAVAILABLE')
     const contextWindow = await this.dependencies.contextWindow?.(connection, selected)
     combineSignals(signal, connection.signal)?.throwIfAborted()
     if (contextWindow !== undefined && (!Number.isSafeInteger(contextWindow) || contextWindow <= 0 ||
       selected.maxContextWindow !== undefined && contextWindow > selected.maxContextWindow)) {
-      throw new LlmError('上下文窗口必须是正整数，且不得超过此账号模型支持的最大窗口。', 'SIWC_INVALID_CONTEXT_WINDOW')
+      throw siwcError('上下文窗口必须是正整数，且不得超过此账号模型支持的最大窗口。', 'SIWC_INVALID_CONTEXT_WINDOW')
     }
     const replayScope = resolveReplayScope(this.dependencies.sessionScope ?? 'standalone', connection)
     // DSH must retain tool-update history for the first probe as well as supported calls.
@@ -145,7 +150,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     if (latest.id !== prepared.id || latest.accountId !== prepared.accountId ||
       (prepared.grantEpoch !== undefined && latest.grantEpoch !== prepared.grantEpoch) ||
       (prepared.activeGeneration !== undefined && latest.activeGeneration !== prepared.activeGeneration)) {
-      throw new LlmError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
+      throw siwcError('ChatGPT 连接已变更，请重新发起请求。', 'SIWC_CONNECTION_CHANGED')
     }
     return { ...prepared, ...latest, signal: combineSignals(prepared.signal, latest.signal) }
   }
@@ -161,7 +166,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     return next
   }
 
-  private async *streamConnection(options: GenerateOptions, prepared?: ProviderConnection): AsyncGenerator<StreamChunk> {
+  private async *streamConnection(options: GenerateOptions<string>, prepared?: ProviderConnection): AsyncGenerator<StreamChunk> {
     const guard = startAuxiliaryGuard(options)
     const callSignal = guard ? combineSignals(options.signal, guard.signal) : options.signal
     let connection = prepared
@@ -177,7 +182,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
       signal?.throwIfAborted()
       await this.dependencies.authorize(guard ? { ...options, signal } : options, connection)
       const model = (await this.catalog(connection, false, signal)).find(model => model.id === options.model)
-      if (!model) throw new LlmError('该模型当前未列入 ChatGPT 账号目录。', 'SIWC_MODEL_UNAVAILABLE')
+      if (!model) throw siwcError('该模型当前未列入 ChatGPT 账号目录。', 'SIWC_MODEL_UNAVAILABLE')
       validateCapabilities(model, options)
       const sessionId = requestSessionId(this.dependencies.sessionScope ?? 'standalone', replayScope, options)
       const context: ReplayContext = {
@@ -187,11 +192,15 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
       }
       const rawEnhancements = typeof this.dependencies.enhancements === 'function'
         ? this.dependencies.enhancements(options, connection) : this.dependencies.enhancements
-      const confirmedResponseIds = options.sessionId && this.dependencies.websocket !== false
-        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context) : undefined
+      const useSocket = Boolean(options.sessionId) && this.dependencies.websocket !== false
+      const baselineId = useSocket
+        ? this.transport.baselineResponseId(connection.id, sessionId, connection.accessToken, connection.credentialGeneration)
+        : undefined
+      const confirmedResponseIds = baselineId !== undefined
+        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context, undefined, new Set([baselineId]))
+        : undefined
       signal?.throwIfAborted()
       const budget = createAttemptBudget()
-      const useSocket = options.sessionId && this.dependencies.websocket !== false
       while (true) {
         stage = 'request'
         const enhancements = this.filterEnhancements(replayScope, options.model, rawEnhancements)
@@ -267,7 +276,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
   private async *httpEvents(body: Record<string, unknown>, sessionId: string, connection: ProviderConnection, signal: AbortSignal | undefined, budget: AttemptBudget,
     onRequestBody?: (body: Record<string, unknown>) => void) {
     signal?.throwIfAborted()
-    if (budget.sendsUsed >= budget.maxSends) throw new LlmError('ChatGPT 请求重试次数已达上限。', 'SIWC_RETRY_EXHAUSTED')
+    if (budget.sendsUsed >= budget.maxSends) throw siwcError('ChatGPT 请求重试次数已达上限。', 'SIWC_RETRY_EXHAUSTED')
     budget.sendsUsed++
     budget.attempt++
     onRequestBody?.(body)
@@ -302,13 +311,13 @@ function warnFailure(purpose: string | undefined, stage: FailureStage, error: un
 
 // SIWC has no wire limit for these DSH calls. Bound generated content locally,
 // approximating a token by four UTF-8 bytes, never exceeding the purpose ceiling.
-function startAuxiliaryGuard(options: GenerateOptions) {
+function startAuxiliaryGuard(options: GenerateOptions<string>) {
   const limits = auxiliaryLimits(options.purpose)
   if (!limits) return
   const maxBytes = 4 * Math.min(options.maxTokens ?? limits.maxTokens, limits.maxTokens)
   const controller = new AbortController()
   const timer = setTimeout(() => {
-    controller.abort(new LlmError('ChatGPT 辅助请求超时。', 'SIWC_AUXILIARY_TIMEOUT'))
+    controller.abort(siwcError('ChatGPT 辅助请求超时。', 'SIWC_AUXILIARY_TIMEOUT'))
   }, limits.timeoutMs)
   timer.unref()
   // Final blocks can revise streamed reasoning. Check both views without double charging.
@@ -323,7 +332,7 @@ function startAuxiliaryGuard(options: GenerateOptions) {
       else if (block.type === 'tool-call') finalized += Buffer.byteLength(block.arguments)
     }
     if (streamed > maxBytes || finalized > maxBytes) {
-      const error = new LlmError('ChatGPT 辅助请求输出超过本地上限。', 'SIWC_AUXILIARY_OUTPUT_LIMIT')
+      const error = siwcError('ChatGPT 辅助请求输出超过本地上限。', 'SIWC_AUXILIARY_OUTPUT_LIMIT')
       controller.abort(error)
       throw error
     }
@@ -331,9 +340,9 @@ function startAuxiliaryGuard(options: GenerateOptions) {
   return { signal: controller.signal, timer, check }
 }
 
-function validateCapabilities(model: CatalogModel, options: GenerateOptions): void {
+function validateCapabilities(model: CatalogModel, options: GenerateOptions<string>): void {
   if (options.reasoningEffort && model.reasoning && !model.reasoning.efforts.some(effort => effort.id === options.reasoningEffort)) {
-    throw new LlmError('所选推理强度未列入该账号的模型能力。', 'SIWC_UNSUPPORTED_REASONING')
+    throw siwcError('所选推理强度未列入该账号的模型能力。', 'SIWC_UNSUPPORTED_REASONING')
   }
   if (model.imageInput === false && options.messages.some(message => message.content.some(block => block.type === 'image' && !block.offloaded))) {
     throw new LlmError('该账号目录声明所选模型不支持图片输入。', 'UNSUPPORTED_CONTENT')

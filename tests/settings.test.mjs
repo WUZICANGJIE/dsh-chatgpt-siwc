@@ -47,7 +47,8 @@ async function mount(t, status, remote = {}, active = 'zh', createNodeMock) {
   const cleanups = []
   const ctx = {
     get: key => key === 'locale' && slotReady && active !== null ? locale : undefined,
-    remote: {$mount() {}, chatgptSiwc: {async status() { reads++; return ok(status) }, ...remote}},
+    remote: {$mount() {}},
+    'remote:chatgptSiwc': {async status() { reads++; return ok(status) }, ...remote},
     effect: setup => cleanups.push(setup()),
     inject: (_, setup) => setup(ctx),
     slots: {

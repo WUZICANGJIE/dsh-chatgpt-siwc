@@ -208,7 +208,7 @@ test('reconnecting replaces credentials and clears prior task/background consent
   assert.equal(state.allowBackground, true);
 });
 
-function options(id?: string, purpose?: GenerateOptions['purpose']): GenerateOptions {
+function options(id?: string, purpose?: string): GenerateOptions<string> {
   return { provider: 'chatgpt-siwc', model: 'fixture-model', messages: [],
     sessionId: id as GenerateOptions['sessionId'], purpose };
 }
