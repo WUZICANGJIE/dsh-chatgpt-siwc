@@ -148,6 +148,7 @@ export class SiwcController {
   dispose(): void {
     this.disposed = true
     clearTimeout(this.timer)
+    this.reads.clear()
     this.listeners.clear()
   }
 

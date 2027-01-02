@@ -76,24 +76,6 @@ test('only the exact current durable content and registration can confirm a resp
   } finally { await ctx.fiber.dispose() }
 })
 
-test('durability diagnostics distinguish absent candidates, failed flush and changed history', async () => {
-  const {ctx, options, assistant} = await setup()
-  const observed: {reason: string; candidates: number; confirmed: number}[] = []
-  const observe = (value: typeof observed[number]) => { observed.push(value) }
-  try {
-    await confirmedResponses(ctx.sessions, {...options, messages: []}, replayContext, observe)
-    await confirmedResponses(ctx.sessions, options, replayContext, observe)
-    ctx.on('session/flush', () => {})
-    await confirmedResponses(ctx.sessions, {...options, messages: [{...assistant, content: [{type: 'text', text: 'changed'}]}]}, replayContext, observe)
-    await confirmedResponses(ctx.sessions, options, replayContext, observe)
-    assert.deepEqual(observed, [
-      {reason: 'no-candidate', candidates: 0, confirmed: 0}, {reason: 'flush-failed', candidates: 1, confirmed: 0},
-      {reason: 'history-mismatch', candidates: 1, confirmed: 0}, {reason: 'confirmed', candidates: 1, confirmed: 1},
-    ])
-    assert.equal((await confirmedResponses(ctx.sessions, options, replayContext, () => { throw new Error('observer') })).size, 1)
-  } finally { await ctx.fiber.dispose() }
-})
-
 test('durability supports v3 replayScope/wireSessionId, candidateResponseIds filtering, and WeakMap serialization caching', async () => {
   const ctx = new Context()
   await ctx.plugin(MemorySessionData)
@@ -149,13 +131,13 @@ test('durability supports v3 replayScope/wireSessionId, candidateResponseIds fil
 
     // Confirm across connectionId rotation when replayScope and wireSessionId match
     const rotatedContext = { ...v3Context, connectionId: 'acct-a:5' }
-    const onlySecond = await confirmedResponses(ctx.sessions, options, rotatedContext, undefined, new Set(['resp-v3-2']))
+    const onlySecond = await confirmedResponses(ctx.sessions, options, rotatedContext, new Set(['resp-v3-2']))
     assert.deepEqual([...onlySecond], ['resp-v3-2'])
     assert.equal(flushCalls, 1)
     assert.equal(contentReads, 0) // first was skipped because candidateResponseIds only requested resp-v3-2
 
     // Absent candidateResponseIds skips flush entirely
-    const absent = await confirmedResponses(ctx.sessions, options, rotatedContext, undefined, new Set(['resp-missing']))
+    const absent = await confirmedResponses(ctx.sessions, options, rotatedContext, new Set(['resp-missing']))
     assert.equal(absent.size, 0)
     assert.equal(flushCalls, 1)
 

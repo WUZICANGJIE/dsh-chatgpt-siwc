@@ -31,8 +31,8 @@ export default class ChatGPTSiwc {
       }, auth, undefined, ref => resolveImageAttachmentAccess(ctx.attachments,
         hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath), ref), {
         sessionScope: ctx.profileContext.dir,
-        confirmedResponses: (options, context, observe, candidateResponseIds) =>
-          confirmedResponses(ctx.sessions, options, context, observe, candidateResponseIds),
+        confirmedResponses: (options, context, candidateResponseIds) =>
+          confirmedResponses(ctx.sessions, options, context, candidateResponseIds),
       })
     ctx.provide(REMOTE_NAMESPACE, this)
     ctx.typert.register(TYPERT)

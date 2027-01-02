@@ -20,7 +20,10 @@ function responseId(message: RequestMessage, context: ReplayContext): string | u
   const envelope = message.source.replayState as { response?: Record<string, unknown> } | undefined
   const value = envelope?.response
   if (!value || typeof value !== 'object') return
-  if (value.version !== undefined && ![2, 3].includes(Number(value.version))) return
+  if (value.version !== undefined) {
+    const version = Number(value.version)
+    if (version !== 2 && version !== 3) return
+  }
   if (!scopeMatches(value, context) || value.model !== context.model) return
   const messageSession = value.wireSessionId ?? value.sessionId
   const contextSession = context.wireSessionId ?? context.sessionId
@@ -28,20 +31,15 @@ function responseId(message: RequestMessage, context: ReplayContext): string | u
   return typeof value.responseId === 'string' ? value.responseId : undefined
 }
 
-export interface DurabilityDiagnostic {
-  reason: 'no-candidate' | 'session-missing' | 'flush-failed' | 'history-mismatch' | 'confirmed' | 'error'
-  candidates: number
-  confirmed: number
-}
-
 /** A returned ID is backed by the current DSH surface AND a completed durability barrier. */
 export async function confirmedResponses(
   store: Pick<SessionStore, 'get' | 'flush'>,
   options: GenerateOptions<string>,
   context: ReplayContext,
-  observe?: (value: DurabilityDiagnostic) => void,
   candidateResponseIds?: ReadonlySet<string>,
 ): Promise<ReadonlySet<string>> {
+  const result = new Set<string>()
+  if (!options.sessionId || candidateResponseIds?.size === 0) return result
   const candidates: { message: Message; id: string }[] = []
   for (const message of options.messages) {
     if (message.role !== 'assistant') continue
@@ -50,18 +48,11 @@ export async function confirmedResponses(
       candidates.push({ message, id })
     }
   }
-  const result = new Set<string>()
-  const finish = (reason: DurabilityDiagnostic['reason']) => {
-    try { observe?.({ reason, candidates: candidates.length, confirmed: result.size }) } catch { /* Observation is independent of persistence. */ }
-    return result
-  }
-  if (!options.sessionId || candidates.length === 0) return finish('no-candidate')
+  if (candidates.length === 0) return result
   const session = store.get(options.sessionId)
-  if (!session) return finish('session-missing')
+  if (!session) return result
   options.signal?.throwIfAborted()
-  try {
-    if (!await store.flush(session)) return finish('flush-failed')
-  } catch (error) { finish('error'); throw error }
+  if (!await store.flush(session)) return result
   options.signal?.throwIfAborted()
   const derived = session.deriveMessages()
   let surface: Map<Message['id'], Message> | undefined
@@ -84,5 +75,5 @@ export async function confirmedResponses(
     )) continue
     result.add(id)
   }
-  return finish(result.size === candidates.length ? 'confirmed' : 'history-mismatch')
+  return result
 }

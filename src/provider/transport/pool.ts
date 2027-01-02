@@ -119,7 +119,13 @@ export class SessionPool {
       this.sessions.add(session)
       return session
     }
-    const saved = [...this.sessions].find(session => session.key === key && !session.active && !session.stale && !session.retireRequested)
+    let saved: Session | undefined
+    for (const session of this.sessions) {
+      if (session.key === key && !session.active && !session.stale && !session.retireRequested) {
+        saved = session
+        break
+      }
+    }
     if (saved) {
       saved.active = true
       saved.sessionKind = sessionKind
@@ -134,7 +140,10 @@ export class SessionPool {
     }
     const previous = this.removals.get(group)
     this.removals.delete(group)
-    const concurrent = [...this.sessions].some(session => session.key === key && session.active && !session.stale)
+    let concurrent = false
+    for (const session of this.sessions) {
+      if (session.key === key && session.active && !session.stale) { concurrent = true; break }
+    }
     let cause = previous?.cause ?? (this.historyEvicted ? 'unknown' : 'first-use')
     if (concurrent) cause = 'concurrent-call'
     if (rotated) cause = 'credential-rotated'
@@ -237,30 +246,45 @@ export class SessionPool {
     session.stale = true
   }
   private retainLatest(group: string): void {
-    const idle = [...this.sessions].filter(session => session.group === group && !session.active && !session.stale && !session.retireRequested)
-    const eligible = idle.filter(session => session.baseline)
-    const candidates = eligible.length ? eligible : idle
-    const newest = candidates.reduce<Session | undefined>((latest, session) =>
-      !latest || session.useOrder > latest.useOrder ? session : latest, undefined)
-    for (const session of idle) if (session !== newest) this.remove(session, 'duplicate-idle')
+    let newestEligible: Session | undefined
+    let newestAny: Session | undefined
+    let idleCount = 0
+    for (const session of this.sessions) {
+      if (session.group !== group || session.active || session.stale || session.retireRequested) continue
+      idleCount++
+      if (!newestAny || session.useOrder > newestAny.useOrder) newestAny = session
+      if (session.baseline && (!newestEligible || session.useOrder > newestEligible.useOrder)) {
+        newestEligible = session
+      }
+    }
+    if (idleCount <= 1) return
+    const newest = newestEligible ?? newestAny
+    for (const session of this.sessions) {
+      if (session.group === group && !session.active && !session.stale && !session.retireRequested && session !== newest) {
+        this.remove(session, 'duplicate-idle')
+      }
+    }
   }
   private prune(): void {
+    const retained: Session[] = []
     for (const session of this.sessions) {
-      if (session.active) this.checkRotation(session)
-    }
-    const idle = [...this.sessions].filter(session => !session.active).sort((a, b) => a.useOrder - b.useOrder)
-    for (const session of idle) {
       this.checkRotation(session)
+      if (session.active) continue
       const expired = this.idleMs !== undefined && elapsed(session.usedAt) >= this.idleMs
       if (session.stale || session.retireRequested || expired) {
         this.remove(session, session.failureCause ?? (session.retireRequested ? 'planned-rotation' : 'idle-expired'))
+      } else {
+        retained.push(session)
       }
     }
-    const retained = idle.filter(session => this.sessions.has(session))
     let excess = retained.length - this.maxIdle
     if (excess <= 0) return
-    const protectedGroups = new Set(retained.filter(session => session.sessionKind === 'conversation')
-      .reverse().slice(0, Math.min(8, this.maxIdle)).map(session => session.group))
+    retained.sort((a, b) => a.useOrder - b.useOrder)
+    const protectedLimit = Math.min(8, this.maxIdle)
+    const protectedGroups = new Set<string>()
+    for (let i = retained.length - 1; i >= 0 && protectedGroups.size < protectedLimit; i--) {
+      if (retained[i].sessionKind === 'conversation') protectedGroups.add(retained[i].group)
+    }
     for (const session of retained) {
       if (excess <= 0) break
       if (protectedGroups.has(session.group)) continue

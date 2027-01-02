@@ -1,7 +1,7 @@
 import WebSocket from 'ws'
 import { LlmError, type BuiltinLlmFailureCode } from '@deepseek-ai/dsh-llm'
 import { siwcError } from '../errors.js'
-import { classifyWireEvent } from '../events.js'
+import { isTerminalWireEvent } from '../events.js'
 import type { DisconnectCause, DisconnectDiagnostic, WireEvent } from './types.js'
 
 function validCloseCode(code: unknown): code is number {
@@ -49,6 +49,7 @@ export async function probeSocket(socket: WebSocket, timeoutMs: number, signal?:
     const onPong = () => done(true)
     const onFail = () => done(false)
     const timer = setTimeout(onFail, timeoutMs)
+    timer.unref()
     socket.once('pong', onPong)
     socket.once('close', onFail)
     socket.once('error', onFail)
@@ -161,9 +162,10 @@ export async function connectSocket(headers: Record<string, string>, signal?: Ab
 }
 
 /** Listeners are installed before send so the first event cannot be lost. */
-export async function* socketEvents(socket: WebSocket, body: Record<string, unknown>, signal: AbortSignal | undefined,
+export async function* socketEvents(socket: WebSocket, body: Record<string, unknown> | string, signal: AbortSignal | undefined,
   timeoutMs: number): AsyncGenerator<WireEvent> {
-  const events: {event: WireEvent; bytes: number}[] = []
+  const events: ({event: WireEvent; bytes: number} | undefined)[] = []
+  let head = 0
   let failure: unknown
   let fatal = false
   let wake: (() => void) | undefined
@@ -181,7 +183,7 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
     ...(lastEventSequence === undefined ? {} : { lastEventSequence }),
   })
   const stop = (error: unknown, protocol = false) => {
-    if (protocol) { fatal = true; failure = error; events.length = 0; queuedBytes = 0 }
+    if (protocol) { fatal = true; failure = error; events.length = 0; head = 0; queuedBytes = 0 }
     else failure ??= error
     notify()
   }
@@ -202,10 +204,21 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
   const message = (raw: WebSocket.RawData) => {
     if (fatal) return
     timer.refresh()
-    const text = raw.toString()
-    const bytes = Buffer.isBuffer(raw) ? raw.byteLength : Buffer.byteLength(text)
+    let bytes: number
+    if (Buffer.isBuffer(raw)) bytes = raw.byteLength
+    else if (Array.isArray(raw)) {
+      bytes = 0
+      for (const part of raw) bytes += part.byteLength
+    } else if (ArrayBuffer.isView(raw)) bytes = raw.byteLength
+    else if (typeof raw === 'string') bytes = Buffer.byteLength(raw)
+    else bytes = raw.byteLength
     queuedBytes += bytes
     if (queuedBytes > 16 * 1024 * 1024) { stop(siwcError('ChatGPT WebSocket 事件超过大小限制。', 'SIWC_INVALID_STREAM'), true); return }
+    const text = Buffer.isBuffer(raw) ? raw.toString('utf8')
+      : Array.isArray(raw) ? Buffer.concat(raw).toString('utf8')
+      : ArrayBuffer.isView(raw) ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
+      : typeof raw === 'string' ? raw
+      : Buffer.from(raw).toString('utf8')
     try {
       const event: unknown = JSON.parse(text)
       if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error()
@@ -221,23 +234,25 @@ export async function* socketEvents(socket: WebSocket, body: Record<string, unkn
   try {
     signal?.throwIfAborted()
     if (socket.readyState !== WebSocket.OPEN) throw buildInterrupt('remote-closed')
-    socket.send(JSON.stringify({...body, type: 'response.create'}), error => { if (error) fail('send-failed') })
+    socket.send(typeof body === 'string' ? body : JSON.stringify({...body, type: 'response.create'}), error => { if (error) fail('send-failed') })
     while (true) {
       signal?.throwIfAborted()
       if (fatal) throw failure
-      const next = events.shift()
-      if (!next) {
+      if (head >= events.length) {
         if (failure) throw failure instanceof SocketInterrupted ? buildInterrupt(failure.disconnect?.cause) : failure
         await new Promise<void>(resolve => { wake = resolve })
         continue
       }
-      const {event, bytes} = next
+      const {event, bytes} = events[head]!
+      events[head++] = undefined
+      if (head >= events.length) { events.length = 0; head = 0 }
+      else if (head >= 64 && head * 2 >= events.length) { events.splice(0, head); head = 0 }
       eventCount++
       if (validEventType(event.type)) lastEventType = event.type
       lastEventSequence = validSequence(event.sequence_number) ? event.sequence_number : eventCount
       queuedBytes = Math.max(0, queuedBytes - bytes)
       yield event
-      if (classifyWireEvent(event).terminal) return
+      if (isTerminalWireEvent(event)) return
     }
   } finally {
     clearTimeout(timer)

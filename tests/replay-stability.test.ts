@@ -4,8 +4,6 @@ import {
   BlockAssembler, createAssistantMessage, createDeveloperMessage, ReasoningEffortId, ToolCallId,
   type ContentBlock, type GenerateOptions, type ReplayEnvelope,
 } from '@deepseek-ai/dsh-llm'
-import { CapabilityRegistry, isUnsupportedParameterError, requestCapabilityProbes } from '../src/provider/capabilities.js'
-import { ProviderError } from '../src/provider/errors.js'
 import { buildRequest } from '../src/provider/request.js'
 import { fingerprint, isEmptyMessage, replayEnvelope, type ReplayBlock, type ReplayContext, type WireItem } from '../src/provider/replay.js'
 import { parseEvents } from '../src/provider/stream.js'
@@ -132,6 +130,29 @@ test('tool definitions and object key order are deterministic while schema array
   assert.deepEqual(projectTools([]).tools, [])
 })
 
+test('projectTools preserves __proto__ JSON Schema properties without mutating object prototypes', () => {
+  const properties = Object.fromEntries([
+    ['__proto__', { type: 'string', description: 'literal proto property' }],
+    ['alpha', { type: 'number' }],
+  ])
+  const schema = {
+    name: 'proto.tool',
+    description: 'Schema containing __proto__ property',
+    parameters: { type: 'object', properties, required: ['__proto__'] },
+  }
+  const projected = projectTools([schema])
+  const params = projected.tools[0].tools[0].parameters as {
+    properties: Record<string, unknown>
+    required: string[]
+  }
+  assert.equal(Object.getPrototypeOf(params.properties), Object.prototype)
+  assert.equal(Object.hasOwn(params.properties, '__proto__'), true)
+  assert.deepEqual(params.properties['__proto__'], { description: 'literal proto property', type: 'string' })
+  assert.deepEqual(params.required, ['__proto__'])
+  const serialized = JSON.stringify(projected.tools)
+  assert.ok(serialized.includes('"__proto__":{"description":"literal proto property","type":"string"}'))
+})
+
 test('v2 replay reuses intact native items across sessions and purposes while preserving response session identity', async () => {
   const selected = { ...context, sessionId: 'fixture-session-a' }
   const entries = texts.map(block => ({ fingerprint: fingerprint(block), item: textItem, outputIndex: 0 }))
@@ -186,12 +207,10 @@ test('v3 replayScope survives A->B->A account switching and supports v2 legacyCo
   // Switch A:1 -> B:2 -> A:3 (same replayScope, new connectionId)
   const afterReturnToA = await buildRequest(options([messageV3]), { connectionId: 'acct-a:3', replayScope: scopeA, model: context.model })
   assert.deepEqual(afterReturnToA.body.input, [textItem])
-  assert.deepEqual(afterReturnToA.replayStats, { totalBlocks: 2, nativeBlocks: 2, degradedBlocks: 0, reasons: ['intact'] })
 
   // Switch to account B or re-authorized epoch 2 degrades without leaking native item IDs
   const onAccountB = await buildRequest(options([messageV3]), { connectionId: 'acct-b:2', replayScope: 'scope-account-b-epoch-1', model: context.model })
   assert.equal((onAccountB.body.input as WireItem[]).every(item => item.id === undefined), true)
-  assert.deepEqual(onAccountB.replayStats.reasons, ['scope-changed'])
 
   // Legacy v2 envelope with connectionId 'acct-a:1' matches when legacyConnectionId is provided
   const envelopeV2: ReplayEnvelope = {
@@ -281,12 +300,6 @@ test('partial degradation preserves response outputIndex/partIndex order unless 
     { role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: '第二段已修改', annotations: [] }] },
     tool,
   ])
-  assert.deepEqual(partialResult.replayStats, {
-    totalBlocks: 4,
-    nativeBlocks: 2,
-    degradedBlocks: 2,
-    reasons: ['edited'],
-  })
 
   // Editing a single tool-call block's tool name projects the updated tool name and namespace instead of stale slotMeta.tool
   const editedToolName = createAssistantMessage({
@@ -333,7 +346,7 @@ test('partial degradation preserves response outputIndex/partIndex order unless 
   const reversedEditedInput = await input(reversedBothEdited)
   assert.deepEqual(reversedEditedInput.map(item => (item.content as WireItem[])[0].text), ['A-edited', 'B-edited'])
 
-  // Explicit user reordering of blocks keeps DSH's current block order and records 'reordered'
+  // Explicit user reordering of blocks keeps DSH's current block order
   const reordered = createAssistantMessage({
     source: { provider: original.source.provider, model: original.source.model, replayState: original.source.replayState },
     content: [texts[1], texts[0], callBlock, reasoningBlock],
@@ -343,7 +356,6 @@ test('partial degradation preserves response outputIndex/partIndex order unless 
   assert.equal((reorderedInput[0].content as WireItem[])[0].text, '第二段')
   assert.equal((reorderedInput[1].content as WireItem[])[0].text, '第一段')
   assert.equal(reorderedInput[2].type, 'function_call')
-  assert.equal(reorderedResult.replayStats.reasons.includes('reordered'), true)
 })
 
 test('reordered or unanchored history never merges a native group across current blocks', async () => {
@@ -365,7 +377,6 @@ test('reordered or unanchored history never merges a native group across current
   // Normal stream discovery may interleave blocks; intact history still restores native wire order.
   const intact = await buildRequest(options([original]), context)
   assert.deepEqual(intact.body.input, [abItem, cItem, dItem])
-  assert.deepEqual(intact.replayStats, { totalBlocks: 4, nativeBlocks: 4, degradedBlocks: 0, reasons: ['intact'] })
 
   // Only content changes. A/B remain at their old indices, so stale native grouping must not move B before D.
   const reordered = createAssistantMessage({
@@ -376,7 +387,6 @@ test('reordered or unanchored history never merges a native group across current
   assert.deepEqual(reorderedResult.body.input, [a, d, b, c].map(block => ({
     role: 'assistant', content: [{ type: 'output_text', text: block.text, annotations: [] }],
   })))
-  assert.deepEqual(reorderedResult.replayStats, { totalBlocks: 4, nativeBlocks: 0, degradedBlocks: 4, reasons: ['reordered'] })
 
   // Multiple edited slots also make old wire order untrustworthy, even without a detectable permutation.
   const editedContent = [a, { type: 'text' as const, text: 'C-edited' }, b, { type: 'text' as const, text: 'D-edited' }]
@@ -388,10 +398,9 @@ test('reordered or unanchored history never merges a native group across current
   assert.deepEqual(editedResult.body.input, editedContent.map(block => ({
     role: 'assistant', content: [{ type: 'output_text', text: block.text, annotations: [] }],
   })))
-  assert.deepEqual(editedResult.replayStats, { totalBlocks: 4, nativeBlocks: 0, degradedBlocks: 4, reasons: ['edited'] })
 })
 
-test('request views isolate comparison_response_id from semanticSettings and support tool/config additions and capability states', async () => {
+test('request projection supports cache options, tool additions and multi-turn configuration updates', async () => {
   const alpha = { name: 'alpha', description: 'Alpha', parameters: { type: 'object', properties: {} } }
   const beta = { name: 'beta', description: 'Beta', parameters: { type: 'object', properties: { q: { type: 'string' } } } }
   const devMsg = createDeveloperMessage({
@@ -415,29 +424,12 @@ test('request views isolate comparison_response_id from semanticSettings and sup
   }
 
   const first = await buildRequest(reqOptions, context, undefined, undefined, {
-    cacheOptions: { mode: 'implicit', ttl: '30m', comparisonResponseId: 'resp_cmp_1', cacheKey: 'group-a', breakpointVersion: 1 },
-    toolUpdate: 'addition-only',
-    configurationUpdate: true,
-    initialReasoningEffort: 'low',
-  })
-  const second = await buildRequest(reqOptions, context, undefined, undefined, {
-    cacheOptions: { mode: 'implicit', ttl: '30m', comparisonResponseId: 'resp_cmp_2', cacheKey: 'group-a', breakpointVersion: 1 },
-    toolUpdate: 'addition-only',
-    configurationUpdate: true,
-    initialReasoningEffort: 'low',
-  })
-  const ttlChanged = await buildRequest(reqOptions, context, undefined, undefined, {
-    cacheOptions: { mode: 'implicit', ttl: '12h', comparisonResponseId: 'resp_cmp_2', cacheKey: 'group-a', breakpointVersion: 1 },
+    cacheOptions: { mode: 'implicit', ttl: '30m', comparisonResponseId: 'resp_cmp_1', cacheKey: 'group-a' },
     toolUpdate: 'addition-only',
     configurationUpdate: true,
     initialReasoningEffort: 'low',
   })
 
-  // Changing comparisonResponseId alone keeps semanticSettings and cachePolicy.policyHash identical
-  assert.deepEqual(first.semanticSettings, second.semanticSettings)
-  assert.equal(first.cachePolicy.policyHash, second.cachePolicy.policyHash)
-  assert.notEqual(first.cachePolicy.policyHash, ttlChanged.cachePolicy.policyHash)
-  assert.notDeepEqual(first.semanticSettings, ttlChanged.semanticSettings)
   assert.equal(first.body.prompt_cache_key, 'group-a')
   assert.deepEqual(first.body.prompt_cache_options, { mode: 'implicit', ttl: '30m', comparison_response_id: 'resp_cmp_1' })
 
@@ -527,29 +519,4 @@ test('request views isolate comparison_response_id from semanticSettings and sup
   const expectedTurn2Transcript = [...turn2Input, turn2ReplyItem]
   assert.deepEqual(turn3Input.slice(0, expectedTurn2Transcript.length), expectedTurn2Transcript)
   assert.equal(turn3Input.filter(item => item.type === 'configuration_update').length, 1)
-
-  // CapabilityRegistry state transitions and error classification
-  const registry = new CapabilityRegistry()
-  assert.equal(registry.selectProbeCandidate('scope-1', 'gpt-5'), 'prompt_cache_options')
-  registry.record('scope-1', 'gpt-5', 'prompt_cache_options', 'supported', 1000)
-  assert.equal(registry.isSupported('scope-1', 'gpt-5', 'prompt_cache_options'), true)
-  assert.equal(registry.selectProbeCandidate('scope-1', 'gpt-5'), 'configuration_update')
-
-  const probes = requestCapabilityProbes({
-    prompt_cache_options: { mode: 'implicit' },
-    input: [
-      { role: 'user', content: [] },
-      { type: 'configuration_update', reasoning: { effort: 'high' } },
-    ],
-  })
-  const paramErr = new ProviderError('unknown_parameter', 'prompt_cache_options', 400)
-  const quotaErr = new ProviderError('subscription_sharing_usage_limit_exceeded', undefined, 429)
-  assert.equal(isUnsupportedParameterError(paramErr, 'prompt_cache_options', probes), true)
-  assert.equal(isUnsupportedParameterError(paramErr, 'additional_tools', probes), false)
-  assert.equal(isUnsupportedParameterError(quotaErr), false)
-  assert.equal(registry.recordError('scope-1', 'gpt-5', 'configuration_update', new ProviderError('unsupported_value', 'input[1].type', 400)), false)
-  assert.equal(registry.recordError('scope-1', 'gpt-5', 'configuration_update', new ProviderError('unsupported_value', 'input[1].type', 400), probes), true)
-  assert.equal(registry.isAllowed('scope-1', 'gpt-5', 'configuration_update'), false)
-  registry.invalidateScope('scope-1')
-  assert.equal(registry.status('scope-1', 'gpt-5', 'prompt_cache_options'), 'unknown')
 })

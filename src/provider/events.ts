@@ -40,43 +40,51 @@ function itemHasOutput(item: WireItem | undefined): boolean {
   return true
 }
 
+const DELTA_OUTPUT: WireEventClassification = Object.freeze({ category: 'delta', emitsOutput: true, terminal: false })
+const DELTA_EMPTY: WireEventClassification = Object.freeze({ category: 'delta', emitsOutput: false, terminal: false })
+const SUMMARY_DONE_OUTPUT: WireEventClassification = Object.freeze({ category: 'reasoning-summary-done', emitsOutput: true, terminal: false })
+const SUMMARY_DONE_EMPTY: WireEventClassification = Object.freeze({ category: 'reasoning-summary-done', emitsOutput: false, terminal: false })
+const ITEM_ADDED_OUTPUT: WireEventClassification = Object.freeze({ category: 'item-added', emitsOutput: true, terminal: false })
+const ITEM_ADDED_EMPTY: WireEventClassification = Object.freeze({ category: 'item-added', emitsOutput: false, terminal: false })
+const ITEM_DONE_OUTPUT: WireEventClassification = Object.freeze({ category: 'item-done', emitsOutput: true, terminal: false })
+const ITEM_DONE_EMPTY: WireEventClassification = Object.freeze({ category: 'item-done', emitsOutput: false, terminal: false })
+const COMPLETED: WireEventClassification = Object.freeze({ category: 'completed', emitsOutput: true, terminal: true })
+const INCOMPLETE: WireEventClassification = Object.freeze({ category: 'incomplete', emitsOutput: true, terminal: true })
+const FAILED: WireEventClassification = Object.freeze({ category: 'failed', emitsOutput: false, terminal: true })
+const STATUS: WireEventClassification = Object.freeze({ category: 'status', emitsOutput: false, terminal: false })
+
+export function isTerminalWireEvent(event: Record<string, unknown>): boolean {
+  const type = event.type
+  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed' || type === 'error'
+}
+
 /** Shared between transport retry boundaries and stream block materialization. */
 export function classifyWireEvent(event: Record<string, unknown>): WireEventClassification {
-  const type = String(event.type)
+  const type = event.type
   if (
     type === 'response.output_text.delta' ||
     type === 'response.refusal.delta' ||
     type === 'response.reasoning_summary_text.delta' ||
     type === 'response.function_call_arguments.delta'
   ) {
-    return {
-      category: 'delta',
-      emitsOutput: typeof event.delta === 'string' && event.delta.length > 0,
-      terminal: false,
-    }
+    return typeof event.delta === 'string' && event.delta.length > 0 ? DELTA_OUTPUT : DELTA_EMPTY
   }
   if (type === 'response.reasoning_summary_text.done' || type === 'response.reasoning_summary_part.done') {
     const text = type === 'response.reasoning_summary_text.done'
       ? event.text
       : (event.part as WireItem | undefined)?.text
-    return { category: 'reasoning-summary-done', emitsOutput: typeof text === 'string' && text.length > 0, terminal: false }
+    return typeof text === 'string' && text.length > 0 ? SUMMARY_DONE_OUTPUT : SUMMARY_DONE_EMPTY
   }
   if (type === 'response.output_item.added') {
     const item = event.item as WireItem | undefined
-    return { category: 'item-added', emitsOutput: item?.type === 'function_call', terminal: false }
+    return item?.type === 'function_call' ? ITEM_ADDED_OUTPUT : ITEM_ADDED_EMPTY
   }
   if (type === 'response.output_item.done') {
     const item = event.item as WireItem | undefined
-    return { category: 'item-done', emitsOutput: itemHasOutput(item), terminal: false }
+    return itemHasOutput(item) ? ITEM_DONE_OUTPUT : ITEM_DONE_EMPTY
   }
-  if (type === 'response.completed') {
-    return { category: 'completed', emitsOutput: true, terminal: true }
-  }
-  if (type === 'response.incomplete') {
-    return { category: 'incomplete', emitsOutput: true, terminal: true }
-  }
-  if (type === 'response.failed' || type === 'error') {
-    return { category: 'failed', emitsOutput: false, terminal: true }
-  }
-  return { category: 'status', emitsOutput: false, terminal: false }
+  if (type === 'response.completed') return COMPLETED
+  if (type === 'response.incomplete') return INCOMPLETE
+  if (type === 'response.failed' || type === 'error') return FAILED
+  return STATUS
 }

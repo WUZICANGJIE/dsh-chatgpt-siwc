@@ -35,6 +35,8 @@ export class ReasoningSummary {
   }
 
   get text(): string {
+    if (this.parts.size === 0) return ''
+    if (this.parts.size === 1) return this.parts.values().next().value!.text
     return [...this.parts.entries()]
       .sort(([a], [b]) => a - b)
       .map(([, part]) => part.text)

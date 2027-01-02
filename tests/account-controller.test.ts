@@ -74,10 +74,9 @@ class FixtureAuth extends SiwcAuth {
   override async revoke(value: Credential): Promise<void> { this.revoked.push(value.subject) }
 }
 
-async function fixture(cacheMeasurements?: (number | undefined)[], beforeCatalog?: () => Promise<Response | void>) {
+async function fixture(beforeCatalog?: () => Promise<Response | void>) {
   const originalFetch = globalThis.fetch
   const signals: {account: string; signal?: AbortSignal | null}[] = []
-  let requestIndex = 0
   globalThis.fetch = async (input, init) => {
     const account = new Headers(init?.headers).get('authorization')?.endsWith('-b') ? 'b' : 'a'
     if (String(input).endsWith('/models')) {
@@ -87,11 +86,10 @@ async function fixture(cacheMeasurements?: (number | undefined)[], beforeCatalog
       return Response.json({models: [{slug: `model-${account}`, display_name: `Model ${account}`, visibility: 'list', context_window: 128000, max_context_window: 256000}]})
     }
     assert.equal(String(input), 'https://api.openai.com/v1/responses')
-    const cached = cacheMeasurements ? cacheMeasurements[requestIndex++] : 4
     return new Response(`data: ${JSON.stringify({type: 'response.completed', response: {
       id: `fixture-response-${account}`, output: [{type: 'message', id: 'fixture-message', role: 'assistant',
         content: [{type: 'output_text', text: 'OK'}]}], usage: {input_tokens: 12, output_tokens: 3,
-          ...(cached === undefined ? {} : {input_tokens_details: {cached_tokens: cached}})}}})}\n\n`, {headers: {'content-type': 'text/event-stream'}})
+          input_tokens_details: {cached_tokens: 4}}}})}\n\n`, {headers: {'content-type': 'text/event-stream'}})
   }
   const auth = new FixtureAuth()
   const credentials = new MemoryCredentials()
@@ -115,7 +113,7 @@ test('a sign-in poll cannot finish before the first model catalog settles', asyn
   let start!: () => void, release!: () => void
   const started = new Promise<void>(resolve => { start = resolve })
   const blocked = new Promise<void>(resolve => { release = resolve })
-  const value = await fixture(undefined, () => { start(); return blocked })
+  const value = await fixture(() => { start(); return blocked })
   try {
     const {controller, auth, signals} = value
     await controller.signOut()
@@ -152,7 +150,7 @@ test('settings can use the active DSH adapter catalog without a second GET', asy
 })
 
 test('empty sign-in catalogs retain the cold status shape and no grant skips the GET', async () => {
-  const value = await fixture(undefined, async () => Response.json({models: []}))
+  const value = await fixture(async () => Response.json({models: []}))
   try {
     const {controller, auth, signals} = value
     const cold = await controller.status()
@@ -172,7 +170,7 @@ test('empty sign-in catalogs retain the cold status shape and no grant skips the
 
 test('a failed login catalog settles with a retryable error and releases the shared request', async () => {
   let fail = true
-  const value = await fixture(undefined, async () => fail ? Response.json({invalid: true}) : undefined)
+  const value = await fixture(async () => fail ? Response.json({invalid: true}) : undefined)
   try {
     const {controller, auth, signals} = value
     await controller.addAccount()
@@ -196,7 +194,7 @@ test('late inference discovery cannot replace a refreshed catalog or invalidate 
   let release!: (response: Response) => void
   const old = new Promise<Response>(resolve => { release = resolve })
   let reads = 0
-  const value = await fixture(undefined, async () => ++reads === 1 ? old : undefined)
+  const value = await fixture(async () => ++reads === 1 ? old : undefined)
   try {
     const {controller, a} = value
     const resolving = controller.adapter.resolveModel('chatgpt-siwc', 'old-model')
@@ -623,5 +621,69 @@ test('cacheSettings persist, probe capabilities, hydrate across Controller resta
     }
   } finally {
     globalThis.fetch = originalFetch
+  }
+})
+
+test('authorize re-reads latest storage state and blocks POST if background consent or sign-in changes mid-read', async () => {
+  for (const mode of ['disable-background', 'sign-out'] as const) {
+    const originalFetch = globalThis.fetch
+    let postCount = 0
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith('/models')) {
+        return Response.json({ models: [{ slug: 'model-a', display_name: 'Model A', visibility: 'list' }] })
+      }
+      postCount++
+      return new Response(`data: ${JSON.stringify({ type: 'response.completed', response: {
+        id: 'resp-unexpected', output: [{ type: 'message', id: 'msg-unexpected', role: 'assistant',
+          content: [{ type: 'output_text', text: 'OK' }] }], usage: { input_tokens: 1, output_tokens: 1 },
+      } })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+    }
+    const auth = new FixtureAuth()
+    const credentials = new MemoryCredentials()
+    const profileDir = `/fixture/auth-freshness-${mode}`
+    const store = new ConnectionStore(credentials, profileDir, auth)
+    const otherStore = new ConnectionStore(credentials, profileDir, auth)
+    await store.connect(credential('a'))
+    const controller = new Controller(store, () => undefined, undefined, auth, async () => {}, undefined, {
+      sessionScope: profileDir, websocket: false,
+    })
+    try {
+      await controller.refreshModels()
+      const origRead = credentials.readRecord.bind(credentials)
+      let suspendedOnce = false
+      let hitRead!: () => void
+      let releaseRead!: () => void
+      const atRead = new Promise<void>(resolve => { hitRead = resolve })
+      const gate = new Promise<void>(resolve => { releaseRead = resolve })
+      credentials.readRecord = async (key) => {
+        const snapshot = await origRead(key)
+        if (!suspendedOnce) {
+          suspendedOnce = true
+          hitRead()
+          await gate
+        }
+        return snapshot
+      }
+      const pending = (async () => {
+        for await (const _chunk of controller.adapter.stream({
+          provider: 'chatgpt-siwc', model: 'model-a',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'independent call' }] }],
+        })) {}
+      })()
+      await atRead
+      if (mode === 'disable-background') {
+        await otherStore.update(state => { state.allowBackground = false })
+      } else {
+        await otherStore.signOut()
+      }
+      releaseRead()
+      await assert.rejects(pending, {
+        code: mode === 'disable-background' ? 'SIWC_CONSENT_REQUIRED' : 'SIWC_CONNECTION_CHANGED',
+      })
+      assert.equal(postCount, 0)
+    } finally {
+      await controller.dispose()
+      globalThis.fetch = originalFetch
+    }
   }
 })

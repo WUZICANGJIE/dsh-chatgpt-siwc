@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import WebSocket, {WebSocketServer} from 'ws'
+import { ChatGPTSiwcAdapter } from '../src/provider/adapter.js'
 import { createAttemptBudget, ResponsesTransport, type DisconnectDiagnostic, type TransportOptions, type TransportRequest, type TransportDecision, type WireEvent } from '../src/provider/transport/index.js'
 import { authenticatedFetch } from '../src/provider/http.js'
 import { socketEvents, SocketInterrupted } from '../src/provider/transport/socket.js'
@@ -796,4 +797,725 @@ test('socketEvents tracks queued bytes without re-stringifying received events',
     for (const s of server.clients) s.terminate()
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
+})
+
+test('self-returning toJSON and key-dependent toJSON preserve standard JSON semantics and terminal completion', async () => {
+  const server = await fixture(socket => socket.send(JSON.stringify(completed('resp-tojson'))))
+  const wire = transport(server)
+  const decisions: TransportDecision[] = []
+  try {
+    const selfReturning = {
+      label: 'safe',
+      toJSON() { return this },
+    }
+    const keyDependent = {
+      toJSON(key: string) { return `key:${key}` },
+    }
+    const firstBody = {
+      ...body(input),
+      tools: [{
+        type: 'namespace',
+        name: 'dsh',
+        tools: [{ type: 'function', name: 'f', parameters: { self: selfReturning, named: keyDependent } }],
+      }],
+    }
+    const firstEvents = await collect(wire.stream(request({ body: firstBody, onDecision: d => decisions.push(d) })))
+    assert.equal(firstEvents.at(-1)?.type, 'response.completed')
+    assert.deepEqual((server.messages[0].tools as { tools: { parameters: Record<string, unknown> }[] }[])[0].tools[0].parameters, {
+      self: { label: 'safe' },
+      named: 'key:named',
+    })
+
+    const extra = { role: 'user', content: [{ type: 'input_text', text: { toJSON(key: string) { return `text-for-${key}` } } }] }
+    const directIndexed = { toJSON(key: string) { return { role: 'user', content: `direct-idx-${key}` } } }
+    const secondBody = {
+      ...firstBody,
+      input: [...input, ...output, extra, directIndexed],
+    }
+    const secondEvents = await collect(wire.stream(request({
+      body: secondBody,
+      confirmedResponseIds: new Set(['resp-tojson']),
+      onDecision: d => decisions.push(d),
+      onRequestBody: observed => { (observed.input as unknown[]).push({ mutated: true }) },
+    })))
+    assert.equal(secondEvents.at(-1)?.type, 'response.completed')
+    assert.equal(decisions[1].mode, 'ws-incremental')
+    assert.deepEqual(server.messages[1].input, [
+      { role: 'user', content: [{ type: 'input_text', text: 'text-for-text' }] },
+      { role: 'user', content: 'direct-idx-3' },
+    ])
+  } finally { wire.dispose(); await server.close() }
+})
+
+test('throwing headers callback after warming does not leak active sessions and preserves warmed socket reuse', async () => {
+  const server = await fixture(socket => socket.send(JSON.stringify(completed('resp-hdr'))))
+  let failHeaders = false
+  const wire = transport(server, {
+    headers: () => {
+      if (failHeaders) throw new Error('Invalid runtime header')
+      return {'x-fixture-attribution': 'ok'}
+    },
+  })
+  const decisions: TransportDecision[] = []
+  try {
+    await collect(wire.stream(request({onDecision: d => decisions.push(d)})))
+    assert.equal(server.connections(), 1)
+
+    failHeaders = true
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(collect(wire.stream(request())), /Invalid runtime header/)
+    }
+
+    failHeaders = false
+    const extra = {role: 'user', content: 'recovered'}
+    await collect(wire.stream(request({
+      body: body([...input, ...output, extra]),
+      confirmedResponseIds: new Set(['resp-hdr']),
+      onDecision: d => decisions.push(d),
+    })))
+    assert.equal(server.connections(), 1)
+    assert.equal(decisions[1].mode, 'ws-incremental')
+    assert.equal(decisions[1].connection?.state, 'reused')
+    assert.equal(server.messages[1].previous_response_id, 'resp-hdr')
+  } finally { wire.dispose(); await server.close() }
+})
+
+test('post-send mutation of request input does not corrupt baseline or cause invalid incremental continuation', async () => {
+  let holdCompletion!: () => void
+  let receivedFirst!: () => void
+  const firstArrived = new Promise<void>(resolve => { receivedFirst = resolve })
+  const allowComplete = new Promise<void>(resolve => { holdCompletion = resolve })
+  let turn = 0
+  const server = await fixture(socket => {
+    turn++
+    if (turn === 1) {
+      socket.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-mut', status: 'in_progress' } }))
+      receivedFirst()
+      void allowComplete.then(() => socket.send(JSON.stringify(completed('resp-mut'))))
+    } else {
+      socket.send(JSON.stringify(completed('resp-mut-2')))
+    }
+  })
+  const wire = transport(server)
+  const decisions: TransportDecision[] = []
+  try {
+    const mutableItem = { role: 'user', content: 'original' }
+    const firstTurn = collect(wire.stream(request({ body: body([mutableItem]), onDecision: d => decisions.push(d) })))
+    await firstArrived
+    mutableItem.content = 'mutated-after-send'
+    holdCompletion()
+    const firstEvents = await firstTurn
+    assert.equal(firstEvents.at(-1)?.type, 'response.completed')
+    assert.deepEqual(server.messages[0].input, [{ role: 'user', content: 'original' }])
+
+    const secondEvents = await collect(wire.stream(request({
+      body: body([mutableItem, ...output, { role: 'user', content: 'next' }]),
+      confirmedResponseIds: new Set(['resp-mut']),
+      onDecision: d => decisions.push(d),
+    })))
+    assert.equal(secondEvents.at(-1)?.type, 'response.completed')
+    assert.equal(decisions[1].mode, 'ws-full')
+    assert.equal(decisions[1].reason, 'prefix-changed')
+    assert.equal(decisions[1].firstDifference, 0)
+    assert.equal('previous_response_id' in server.messages[1], false)
+  } finally { holdCompletion(); wire.dispose(); await server.close() }
+})
+
+test('stateful toJSON is called once per value across WS send, retry, HTTP fallback, cooldown, and observers', async (t) => {
+  // 1. WS send + observer + subsequent continuation must agree on 1st-call value
+  {
+    const server = await fixture(socket => socket.send(JSON.stringify(completed('resp-stateful-1'))))
+    const wire = transport(server)
+    const decisions: TransportDecision[] = []
+    const observed: Record<string, unknown>[] = []
+    try {
+      let contentCalls = 0
+      let toolCalls = 0
+      let cacheCalls = 0
+      const statefulContent = { toJSON(key: string) { contentCalls++; return contentCalls === 1 ? `${key}:string` : 123 } }
+      const statefulParam = { toJSON(key: string) { toolCalls++; return toolCalls === 1 ? `${key}:v1` : 999 } }
+      const statefulMode = { toJSON() { cacheCalls++; return cacheCalls === 1 ? 'implicit' : 'mutated' } }
+      const firstBody = {
+        ...body([{ role: 'user', content: statefulContent }]),
+        tools: [{ type: 'function', name: 'f', parameters: { field: statefulParam } }],
+        prompt_cache_options: { mode: statefulMode, comparison_response_id: 'cmp-1' },
+      }
+      await collect(wire.stream(request({
+        body: firstBody,
+        onDecision: d => decisions.push(d),
+        onRequestBody: payload => {
+          observed.push(structuredClone(payload))
+          ;(payload.input as Record<string, unknown>[])[0].content = 'observer-mutated'
+        },
+      })))
+      assert.equal(contentCalls, 1)
+      assert.equal(toolCalls, 1)
+      assert.equal(cacheCalls, 1)
+      assert.deepEqual(server.messages[0].input, [{ role: 'user', content: 'content:string' }])
+      assert.deepEqual((server.messages[0].tools as { parameters: Record<string, unknown> }[])[0].parameters, { field: 'field:v1' })
+      assert.deepEqual(server.messages[0].prompt_cache_options, { mode: 'implicit', comparison_response_id: 'cmp-1' })
+      assert.deepEqual(observed[0].input, [{ role: 'user', content: 'content:string' }])
+
+      // Matching the 1st-call wire value continues incrementally
+      await collect(wire.stream(request({
+        body: {
+          ...body([{ role: 'user', content: 'content:string' }, ...output, { role: 'user', content: 'next' }]),
+          tools: [{ type: 'function', name: 'f', parameters: { field: 'field:v1' } }],
+          prompt_cache_options: { mode: 'implicit', comparison_response_id: 'cmp-2' },
+        },
+        confirmedResponseIds: new Set(['resp-stateful-1']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[1].mode, 'ws-incremental')
+      assert.equal(decisions[1].reason, 'continued')
+
+      // Using the 2nd-call value (123) does not falsely continue
+      await collect(wire.stream(request({
+        body: {
+          ...body([{ role: 'user', content: 123 }, ...output, { role: 'user', content: 'next' }, ...output, { role: 'user', content: 'third' }]),
+          tools: [{ type: 'function', name: 'f', parameters: { field: 'field:v1' } }],
+          prompt_cache_options: { mode: 'implicit' },
+        },
+        confirmedResponseIds: new Set(['resp-stateful-1']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[2].mode, 'ws-full')
+      assert.equal(decisions[2].reason, 'prefix-changed')
+      assert.equal(decisions[2].firstDifference, 0)
+    } finally { wire.dispose(); await server.close() }
+  }
+
+  // 2. Single snapshot reused across WS incremental -> previous_response_not_found full retry -> HTTP fallback + observers
+  {
+    let turn = 0
+    const server = await fixture((socket, message) => {
+      turn++
+      if (turn === 1) {
+        socket.send(JSON.stringify(completed('resp-chain-1')))
+      } else if (message.previous_response_id) {
+        socket.send(JSON.stringify({ type: 'error', error: { code: 'previous_response_not_found' } }))
+      } else {
+        socket.terminate()
+      }
+    })
+    const httpBodies: Record<string, unknown>[] = []
+    const httpSerialized: string[] = []
+    const wire = transport(server, {
+      http: async payload => {
+        httpBodies.push(structuredClone(payload))
+        httpSerialized.push(JSON.stringify(payload))
+        return sse(completed('resp-chain-http'))
+      },
+    })
+    const decisions: TransportDecision[] = []
+    const observed: Record<string, unknown>[] = []
+    try {
+      await collect(wire.stream(request({
+        body: {
+          ...body([{ role: 'user', content: 'hi' }]),
+          tools: [{ type: 'function', name: 't', parameters: { x: 'a' } }],
+        },
+      })))
+      let prefixCalls = 0
+      let deltaCalls = 0
+      let toolCalls = 0
+      const chainBody = {
+        ...body([
+          { role: 'user', content: { toJSON() { prefixCalls++; return prefixCalls === 1 ? 'hi' : 'wrong-prefix' } } },
+          ...output,
+          { role: 'user', content: { toJSON() { deltaCalls++; return deltaCalls === 1 ? 'string' : 123 } } },
+        ]),
+        tools: [{ type: 'function', name: 't', parameters: { x: { toJSON() { toolCalls++; return toolCalls === 1 ? 'a' : 'b' } } } }],
+      }
+      const events = await collect(wire.stream(request({
+        body: chainBody,
+        confirmedResponseIds: new Set(['resp-chain-1']),
+        budget: createAttemptBudget({ maxSends: 3 }),
+        onDecision: d => decisions.push(d),
+        onRequestBody: payload => {
+          observed.push(structuredClone(payload))
+          ;(payload.input as Record<string, unknown>[]).push({ injectedByObserver: true })
+        },
+      })))
+      assert.equal(events.at(-1)?.type, 'response.completed')
+      assert.equal(prefixCalls, 1)
+      assert.equal(deltaCalls, 1)
+      assert.equal(toolCalls, 1)
+      assert.deepEqual(decisions.map(({ connection: _c, ...d }) => d), [
+        { mode: 'ws-incremental', reason: 'continued' },
+        { mode: 'ws-full', reason: 'previous-response-missing' },
+        { mode: 'http-fallback', reason: 'socket-fallback' },
+      ])
+      // All three attempts (incremental, retry full, HTTP fallback) and all three observer snapshots agree on 1st-call values
+      assert.deepEqual(server.messages[1].input, [{ role: 'user', content: 'string' }])
+      assert.deepEqual(server.messages[2].input, [{ role: 'user', content: 'hi' }, ...output, { role: 'user', content: 'string' }])
+      assert.deepEqual(httpBodies[0].input, [{ role: 'user', content: 'hi' }, ...output, { role: 'user', content: 'string' }])
+      assert.deepEqual((JSON.parse(httpSerialized[0]) as { tools: { parameters: Record<string, unknown> }[] }).tools[0].parameters, { x: 'a' })
+      assert.deepEqual(observed[0].input, [{ role: 'user', content: 'string' }])
+      assert.deepEqual(observed[1].input, [{ role: 'user', content: 'hi' }, ...output, { role: 'user', content: 'string' }])
+      assert.deepEqual(observed[2].input, [{ role: 'user', content: 'hi' }, ...output, { role: 'user', content: 'string' }])
+    } finally { wire.dispose(); await server.close() }
+  }
+
+  // 3. Direct HTTP during ws-cooldown evaluates toJSON once even with onRequestBody + JSON.stringify in options.http
+  {
+    let now = 50_000
+    t.mock.method(Date, 'now', () => now)
+    const httpBodies: Record<string, unknown>[] = []
+    const wire = new ResponsesTransport({
+      cooldownBaseMs: 30_000,
+      socketFactory: async () => { throw new SocketInterrupted({ cause: 'handshake-failed' }) },
+      http: async payload => {
+        httpBodies.push(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>)
+        return sse(completed('resp-cd'))
+      },
+    })
+    try {
+      // Enter cooldown via handshake failure
+      await collect(wire.stream(request()))
+      now += 1_000
+      let cooldownCalls = 0
+      const observed: Record<string, unknown>[] = []
+      const decisions: TransportDecision[] = []
+      await collect(wire.stream(request({
+        body: body([{ role: 'user', content: { toJSON() { cooldownCalls++; return cooldownCalls === 1 ? 'string' : 123 } } }]),
+        onDecision: d => decisions.push(d),
+        onRequestBody: payload => {
+          observed.push(structuredClone(payload))
+          ;(payload.input as Record<string, unknown>[])[0].content = 'observer-changed'
+        },
+      })))
+      assert.equal(decisions[0].reason, 'ws-cooldown')
+      assert.equal(cooldownCalls, 1)
+      assert.deepEqual(observed[0].input, [{ role: 'user', content: 'string' }])
+      assert.deepEqual(httpBodies[1].input, [{ role: 'user', content: 'string' }])
+    } finally { t.mock.restoreAll(); wire.dispose() }
+  }
+})
+
+test('post-send input mutation does not leak into previous_response_not_found retry or HTTP fallback', async () => {
+  // 1. previous_response_not_found full retry preserves pre-send snapshot and matches subsequent continuation
+  {
+    let receivedIncremental!: () => void
+    let releaseRetryError!: () => void
+    const incrementalArrived = new Promise<void>(resolve => { receivedIncremental = resolve })
+    const allowRetryError = new Promise<void>(resolve => { releaseRetryError = resolve })
+    let turn = 0
+    const server = await fixture((socket, message) => {
+      turn++
+      if (turn === 1) {
+        socket.send(JSON.stringify(completed('resp-r1')))
+      } else if (message.previous_response_id === 'resp-r1') {
+        receivedIncremental()
+        void allowRetryError.then(() => socket.send(JSON.stringify({ type: 'error', error: { code: 'previous_response_not_found' } })))
+      } else if (turn === 3) {
+        socket.send(JSON.stringify(completed('resp-r2')))
+      } else {
+        socket.send(JSON.stringify(completed(`resp-r${turn}`)))
+      }
+    })
+    const wire = transport(server)
+    const decisions: TransportDecision[] = []
+    const observed: Record<string, unknown>[] = []
+    try {
+      await collect(wire.stream(request()))
+      const mutableTail = { role: 'user', content: 'more' }
+      const secondTurn = collect(wire.stream(request({
+        body: body([...input, ...output, mutableTail]),
+        confirmedResponseIds: new Set(['resp-r1']),
+        onDecision: d => decisions.push(d),
+        onRequestBody: payload => observed.push(structuredClone(payload)),
+      })))
+      await incrementalArrived
+      mutableTail.content = 'changed'
+      releaseRetryError()
+      const secondEvents = await secondTurn
+      assert.equal(secondEvents.at(-1)?.type, 'response.completed')
+      assert.deepEqual(decisions.map(({ connection: _c, ...d }) => d), [
+        { mode: 'ws-incremental', reason: 'continued' },
+        { mode: 'ws-full', reason: 'previous-response-missing' },
+      ])
+      // Retry sent the pre-send snapshot ('more'), not the post-send mutation ('changed')
+      assert.deepEqual(server.messages[1].input, [{ role: 'user', content: 'more' }])
+      assert.deepEqual(server.messages[2].input, [...input, ...output, { role: 'user', content: 'more' }])
+      assert.deepEqual(observed[1].input, [...input, ...output, { role: 'user', content: 'more' }])
+
+      // Next turn with 'more' (what was actually sent) continues incrementally
+      await collect(wire.stream(request({
+        body: body([...input, ...output, { role: 'user', content: 'more' }, ...output, { role: 'user', content: 'after' }]),
+        confirmedResponseIds: new Set(['resp-r2']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[2].mode, 'ws-incremental')
+      assert.equal(decisions[2].reason, 'continued')
+
+      // Next turn with 'changed' triggers prefix-changed instead of falsely continuing
+      await collect(wire.stream(request({
+        body: body([...input, ...output, { role: 'user', content: 'changed' }, ...output, { role: 'user', content: 'after' }, ...output, { role: 'user', content: 'final' }]),
+        confirmedResponseIds: new Set(['resp-r4']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[3].mode, 'ws-full')
+      assert.equal(decisions[3].reason, 'prefix-changed')
+      assert.equal(decisions[3].firstDifference, 2)
+    } finally { releaseRetryError(); wire.dispose(); await server.close() }
+  }
+
+  // 2. HTTP fallback after post-send socket drop sends pre-send snapshot ('more'), not mutated ('changed')
+  {
+    let receivedWs!: () => void
+    let releaseDrop!: () => void
+    const wsArrived = new Promise<void>(resolve => { receivedWs = resolve })
+    const allowDrop = new Promise<void>(resolve => { releaseDrop = resolve })
+    const server = await fixture(socket => {
+      receivedWs()
+      void allowDrop.then(() => socket.terminate())
+    })
+    const httpBodies: Record<string, unknown>[] = []
+    const observed: Record<string, unknown>[] = []
+    const wire = transport(server, {
+      http: async payload => {
+        httpBodies.push(structuredClone(payload))
+        return sse(completed('resp-http-mut'))
+      },
+    })
+    try {
+      const mutableItem = { role: 'user', content: 'more' }
+      const pending = collect(wire.stream(request({
+        body: body([mutableItem]),
+        onRequestBody: payload => observed.push(structuredClone(payload)),
+      })))
+      await wsArrived
+      mutableItem.content = 'changed'
+      releaseDrop()
+      const events = await pending
+      assert.equal(events.at(-1)?.type, 'response.completed')
+      assert.deepEqual(server.messages[0].input, [{ role: 'user', content: 'more' }])
+      assert.deepEqual(httpBodies[0].input, [{ role: 'user', content: 'more' }])
+      assert.deepEqual(observed[1].input, [{ role: 'user', content: 'more' }])
+    } finally { releaseDrop(); wire.dispose(); await server.close() }
+  }
+})
+
+test('WS and HTTP share native JSON.stringify parity for function/class static toJSON and original property evaluation order', async (t) => {
+  // 1. Class/function with static toJSON (e.g. schema properties.q) matches native JSON.stringify across WS and direct HTTP
+  {
+    let qCalls = 0
+    let qType = 'string'
+    class QuerySchema {
+      static toJSON(key: string) {
+        qCalls++
+        return { type: qType, description: `param:${key}` }
+      }
+    }
+    let selfFnCalls = 0
+    const selfReturningFn = Object.assign(() => {}, {
+      toJSON() { selfFnCalls++; return this },
+    })
+    const makeToolBody = (items: unknown[]) => ({
+      ...body(items),
+      tools: [{
+        type: 'function',
+        name: 'search',
+        parameters: {
+          type: 'object',
+          properties: {
+            q: QuerySchema,
+            omittedPlain: () => {},
+            omittedSelf: selfReturningFn,
+          },
+          required: ['q'],
+          examples: [selfReturningFn, () => {}],
+        },
+      }],
+    })
+
+    const server = await fixture(socket => socket.send(JSON.stringify(completed('resp-fn-1'))))
+    const wsWire = transport(server)
+    const httpBodies: Record<string, unknown>[] = []
+    let now = 80_000
+    t.mock.method(Date, 'now', () => now)
+    const httpWire = new ResponsesTransport({
+      cooldownBaseMs: 30_000,
+      socketFactory: async () => { throw new SocketInterrupted({ cause: 'handshake-failed' }) },
+      http: async payload => {
+        httpBodies.push(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>)
+        return sse(completed('resp-fn-http'))
+      },
+    })
+    const decisions: TransportDecision[] = []
+    try {
+      // Enter ws-cooldown on httpWire
+      await collect(httpWire.stream(request()))
+      now += 1_000
+
+      // Send over WS
+      qCalls = 0
+      selfFnCalls = 0
+      await collect(wsWire.stream(request({ body: makeToolBody(input), onDecision: d => decisions.push(d) })))
+      assert.equal(qCalls, 1)
+      assert.equal(selfFnCalls, 2) // once for properties.omittedSelf, once for examples[0]
+
+      // Send over direct HTTP (ws-cooldown)
+      qCalls = 0
+      selfFnCalls = 0
+      await collect(httpWire.stream(request({ body: makeToolBody(input) })))
+      assert.equal(qCalls, 1)
+      assert.equal(selfFnCalls, 2)
+
+      // Exact WS vs HTTP parity: properties.q preserved, functions omitted in object / null in array
+      assert.deepEqual(server.messages[0].tools, httpBodies[1].tools)
+      const wsParams = (server.messages[0].tools as { parameters: Record<string, unknown> }[])[0].parameters
+      assert.deepEqual(wsParams, {
+        type: 'object',
+        properties: { q: { type: 'string', description: 'param:q' } },
+        required: ['q'],
+        examples: [null, null],
+      })
+
+      // Changing static toJSON output from 'string' to 'number' must trigger settings-changed (ws-full), not ws-incremental
+      qType = 'number'
+      await collect(wsWire.stream(request({
+        body: makeToolBody([...input, ...output, { role: 'user', content: 'next' }]),
+        confirmedResponseIds: new Set(['resp-fn-1']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[1].mode, 'ws-full')
+      assert.equal(decisions[1].reason, 'settings-changed')
+      assert.deepEqual(
+        ((server.messages[1].tools as { parameters: { properties: Record<string, unknown> } }[])[0].parameters.properties.q),
+        { type: 'number', description: 'param:q' },
+      )
+    } finally { t.mock.restoreAll(); wsWire.dispose(); httpWire.dispose(); await server.close() }
+  }
+
+  // 2. Shared stateful counter in { z, a } evaluates in original declaration order (z before a) across WS and HTTP,
+  //    while still canonicalizing keys afterward for incremental continuation
+  {
+    const makeOrderedBody = (items: unknown[]) => {
+      let counter = 0
+      const next = () => ({ toJSON(key: string) { counter++; return `${key}:${counter}` } })
+      return {
+        model: 'gpt-5.4',
+        z_top: next(),
+        a_top: next(),
+        prompt_cache_options: { ttl: next(), mode: next(), comparison_response_id: next() },
+        tools: [{
+          type: 'function',
+          name: 'ordered',
+          parameters: { z: next(), a: next() },
+        }],
+        input: items.map(item => item === 'COUNTER_ITEM' ? { z: next(), a: next() } : item),
+        store: false,
+      }
+    }
+
+    const server = await fixture(socket => socket.send(JSON.stringify(completed('resp-ord-1'))))
+    const wsWire = transport(server)
+    const httpBodies: Record<string, unknown>[] = []
+    let now = 90_000
+    t.mock.method(Date, 'now', () => now)
+    const httpWire = new ResponsesTransport({
+      cooldownBaseMs: 30_000,
+      socketFactory: async () => { throw new SocketInterrupted({ cause: 'handshake-failed' }) },
+      http: async payload => {
+        httpBodies.push(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>)
+        return sse(completed('resp-ord-http'))
+      },
+    })
+    const decisions: TransportDecision[] = []
+    try {
+      // Enter ws-cooldown on httpWire
+      await collect(httpWire.stream(request()))
+      now += 1_000
+
+      await collect(wsWire.stream(request({
+        body: makeOrderedBody(['COUNTER_ITEM']),
+        onDecision: d => decisions.push(d),
+      })))
+      await collect(httpWire.stream(request({
+        body: makeOrderedBody(['COUNTER_ITEM']),
+      })))
+
+      const wsMsg = server.messages[0]
+      const httpMsg = httpBodies[1]
+      // Strip transport-specific envelope keys and compare exact resolved values
+      const { type: _wsType, ...wsBody } = wsMsg
+      const { stream: _httpStream, ...httpBody } = httpMsg
+      assert.deepEqual(wsBody, httpBody)
+      assert.equal(wsBody.z_top, 'z_top:1')
+      assert.equal(wsBody.a_top, 'a_top:2')
+      assert.deepEqual(wsBody.prompt_cache_options, {
+        ttl: 'ttl:3',
+        mode: 'mode:4',
+        comparison_response_id: 'comparison_response_id:5',
+      })
+      assert.deepEqual((wsBody.tools as { parameters: Record<string, unknown> }[])[0].parameters, {
+        z: 'z:6',
+        a: 'a:7',
+      })
+      assert.deepEqual(wsBody.input, [{ z: 'z:8', a: 'a:9' }])
+
+      // Subsequent turn with keys declared in reversed order (a before z) but identical values continues incrementally
+      await collect(wsWire.stream(request({
+        body: {
+          a_top: 'a_top:2',
+          z_top: 'z_top:1',
+          model: 'gpt-5.4',
+          prompt_cache_options: { mode: 'mode:4', ttl: 'ttl:3', comparison_response_id: 'cmp-different' },
+          tools: [{
+            name: 'ordered',
+            parameters: { a: 'a:7', z: 'z:6' },
+            type: 'function',
+          }],
+          input: [{ a: 'a:9', z: 'z:8' }, ...output, { role: 'user', content: 'follow-up' }],
+          store: false,
+        },
+        confirmedResponseIds: new Set(['resp-ord-1']),
+        onDecision: d => decisions.push(d),
+      })))
+      assert.equal(decisions[1].mode, 'ws-incremental')
+      assert.equal(decisions[1].reason, 'continued')
+    } finally { t.mock.restoreAll(); wsWire.dispose(); httpWire.dispose(); await server.close() }
+  }
+})
+
+test('unexpected error while recording baseline clears baseline without dropping terminal usage or finish', async () => {
+  const completedWithUsage: WireEvent = {
+    type: 'response.completed',
+    response: {
+      id: 'resp-good',
+      status: 'completed',
+      output: [{ type: 'message', id: 'msg-good', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+      usage: { input_tokens: 10, output_tokens: 2, input_tokens_details: { cached_tokens: 4 } },
+    },
+  }
+  const createFakeSocket = () => {
+    const sock = new EventEmitter()
+    return Object.assign(sock, {
+      readyState: WebSocket.OPEN as number,
+      send(_payload: string, cb?: (err?: Error) => void) {
+        cb?.()
+        setImmediate(() => {
+          sock.emit('message', Buffer.from(JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'ok' })))
+          sock.emit('message', Buffer.from(JSON.stringify(completedWithUsage)))
+        })
+      },
+      terminate() { this.readyState = WebSocket.CLOSED },
+    }) as unknown as WebSocket
+  }
+  const wire = new ResponsesTransport({
+    socketFactory: async () => createFakeSocket(),
+    http: async () => { throw new Error('Unexpected HTTP') },
+  })
+  const adapter = new ChatGPTSiwcAdapter({
+    connection: async () => ({ id: 'connection-one', accessToken: 'fixture-access' }),
+    authorize: async () => {},
+    socketFactory: async () => createFakeSocket(),
+    fetch: async url => {
+      if (String(url).endsWith('/models')) {
+        return Response.json({ models: [{ slug: 'fixture-model', display_name: 'Fixture', visibility: 'list' }] })
+      }
+      throw new Error('Unexpected HTTP')
+    },
+  })
+  const origParse = JSON.parse
+  JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+    const parsed = origParse(text, reviver)
+    if (parsed && typeof parsed === 'object' && (parsed as WireEvent).type === 'response.completed') {
+      const response = (parsed as { response: { output: Record<string, unknown>[] } }).response
+      // Keep message fields readable for stream finalization while making extra property enumeration throw in remember().
+      Object.defineProperty(response.output[0], 'boom', { enumerable: true, get() { throw new Error('baseline boom') } })
+    }
+    return parsed
+  }) as typeof JSON.parse
+  try {
+    const events = await collect(wire.stream(request()))
+    assert.equal(events.at(-1)?.type, 'response.completed')
+    // Baseline was abandoned cleanly rather than crashing the stream.
+    assert.equal(wire.baselineResponseId('connection-one', 'session-one', 'fixture-access'), undefined)
+
+    const chunks = []
+    for await (const chunk of adapter.stream({
+      provider: 'chatgpt-siwc',
+      model: 'fixture-model',
+      sessionId: 'session-one' as never,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    })) {
+      chunks.push(chunk)
+    }
+    assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage'), [
+      { type: 'usage', usage: { inputTokens: 6, cacheReadTokens: 4, outputTokens: 2 } },
+    ])
+    assert.equal(chunks.at(-1)?.type, 'finish')
+  } finally {
+    JSON.parse = origParse
+    wire.dispose()
+    adapter.dispose()
+  }
+})
+
+test('socketEvents drains large bursts via head index, rejects oversized buffers pre-decode, and decodes ArrayBufferView frames', async () => {
+  // 1. Large queued burst (>64 events) drains in exact order under consumer backpressure
+  const burstEmitter = new EventEmitter()
+  const burstCount = 150
+  const burstSocket = Object.assign(burstEmitter, {
+    readyState: WebSocket.OPEN,
+    send(_payload: string, cb?: (err?: Error) => void) {
+      cb?.()
+      for (let i = 0; i < burstCount; i++) {
+        burstEmitter.emit('message', Buffer.from(JSON.stringify({
+          type: 'response.output_text.delta', sequence_number: i + 1, delta: `d${i}`,
+        })))
+      }
+      burstEmitter.emit('message', Buffer.from(JSON.stringify(completed('resp-burst'))))
+    },
+  })
+  const burstEvents = await collect(socketEvents(burstSocket as unknown as WebSocket, body(), undefined, 30_000))
+  assert.equal(burstEvents.length, burstCount + 1)
+  assert.equal(burstEvents[0].delta, 'd0')
+  assert.equal(burstEvents[burstCount - 1].delta, `d${burstCount - 1}`)
+  assert.equal(burstEvents[burstCount].type, 'response.completed')
+
+  // 2. Oversized Buffer is rejected before decoding to string
+  const oversizedEmitter = new EventEmitter()
+  let decoded = false
+  const oversizedSocket = Object.assign(oversizedEmitter, {
+    readyState: WebSocket.OPEN,
+    send(_payload: string, cb?: (err?: Error) => void) {
+      cb?.()
+      const huge = Buffer.alloc(16 * 1024 * 1024 + 1)
+      huge.toString = () => { decoded = true; return '' }
+      oversizedEmitter.emit('message', huge)
+    },
+  })
+  await assert.rejects(collect(socketEvents(oversizedSocket as unknown as WebSocket, body(), undefined, 30_000)),
+    { code: 'SIWC_INVALID_STREAM' })
+  assert.equal(decoded, false)
+
+  // 3. ArrayBufferView (DataView and Uint16Array) with non-zero byteOffset decodes accurately
+  const viewEmitter = new EventEmitter()
+  const viewSocket = Object.assign(viewEmitter, {
+    readyState: WebSocket.OPEN,
+    send(_payload: string, cb?: (err?: Error) => void) {
+      cb?.()
+      const prefix = Buffer.from('PADDING!')
+      const firstBytes = Buffer.from(JSON.stringify({ type: 'response.output_text.delta', delta: 'from-dataview' }))
+      const buf1 = Buffer.concat([prefix, firstBytes, prefix])
+      const dataView = new DataView(buf1.buffer, buf1.byteOffset + prefix.byteLength, firstBytes.byteLength)
+      viewEmitter.emit('message', dataView)
+
+      // Ensure even byte length for Uint16Array slice with non-zero byteOffset
+      let secondJson = JSON.stringify(completed('resp-view'))
+      if (Buffer.byteLength(secondJson) % 2 !== 0) secondJson += ' '
+      const secondBytes = Buffer.from(secondJson)
+      const buf2 = Buffer.concat([prefix, secondBytes, prefix])
+      const uint16 = new Uint16Array(buf2.buffer, buf2.byteOffset + prefix.byteLength, secondBytes.byteLength / 2)
+      viewEmitter.emit('message', uint16)
+    },
+  })
+  const viewEvents = await collect(socketEvents(viewSocket as unknown as WebSocket, body(), undefined, 30_000))
+  assert.equal(viewEvents.length, 2)
+  assert.equal(viewEvents[0].delta, 'from-dataview')
+  assert.equal(viewEvents[1].type, 'response.completed')
 })

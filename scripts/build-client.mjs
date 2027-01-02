@@ -10,6 +10,7 @@ const sharedModules = [
 const result = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/index.tsx', import.meta.url))],
   bundle: true,
+  minify: true,
   write: false,
   format: 'cjs',
   platform: 'browser',

@@ -38,11 +38,12 @@ export class SiwcAuth {
 
   async refresh(credential: Credential, signal?: AbortSignal): Promise<Credential> {
     if (!credential.refreshToken) throw new AuthError('refresh_unavailable', '请重新登录以续期 ChatGPT 连接。');
+    const discovery = await this.protocol.discovery(signal);
     const token = await this.protocol.exchange({ grant_type: 'refresh_token',
-      client_id: credential.issuedClientId, refresh_token: credential.refreshToken }, signal);
+      client_id: credential.issuedClientId, refresh_token: credential.refreshToken }, signal, discovery);
     if (!token.refresh_token) throw new AuthError('invalid_response', 'OpenAI 未返回替换续期凭据。');
     const identity = token.id_token
-      ? await this.protocol.identity(token.id_token, credential.issuedClientId, undefined, signal)
+      ? await this.protocol.identity(token.id_token, credential.issuedClientId, undefined, signal, discovery)
       : { sub: credential.subject };
     if (identity.sub !== credential.subject) throw new AuthError('invalid_identity', '续期返回的账号与当前连接不一致，请重新登录。');
     return credentials(token, identity, credential, credential);
@@ -65,8 +66,9 @@ export class SiwcAuth {
     if (options.registration && issuedClientId !== options.registration.issuedClientId) {
       throw new AuthError('invalid_identity', '登录返回的注册身份与选择的连接不一致。');
     }
+    const discovery = await this.protocol.discovery(attempt.signal);
     const token = await this.protocol.exchange({ grant_type: 'authorization_code', client_id: issuedClientId,
-      code, code_verifier: attempt.verifier, redirect_uri: attempt.redirectUri }, attempt.signal)
+      code, code_verifier: attempt.verifier, redirect_uri: attempt.redirectUri }, attempt.signal, discovery)
       .catch(error => {
         if (error instanceof AuthError && error.code === 'invalid_grant') {
           throw new AuthError(error.code, error.message, error.status, issuedClientId);
@@ -74,7 +76,7 @@ export class SiwcAuth {
         throw error;
       });
     if (!token.id_token) throw new AuthError('invalid_identity', '登录返回的身份凭据缺失。');
-    const identity = await this.protocol.identity(token.id_token, issuedClientId, attempt.nonce, attempt.signal);
+    const identity = await this.protocol.identity(token.id_token, issuedClientId, attempt.nonce, attempt.signal, discovery);
     if (options.registration && identity.sub !== options.registration.subject) {
       throw new AuthError('invalid_identity', '登录返回的账号与选择的连接不一致。');
     }

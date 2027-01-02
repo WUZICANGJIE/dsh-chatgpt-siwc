@@ -7,6 +7,8 @@ import { accountId, cacheSettings, credential, decode, emptyPreferences, project
   type AccountState, type CacheSettings, type CapabilityEntry, type CapabilityStatus, type StoredState } from './accounts.js'
 export type { CacheSettings, CapabilityEntry, CapabilityStatus, StoredState } from './accounts.js'
 
+const hostIdSchema = z.object({hostId: z.string().min(1)})
+
 export interface PublicAccount {id: string; email?: string; authenticated: boolean; planEnabled: boolean}
 export interface ConnectionValue {
   id: string; accountId: string; accessToken: string; grantEpoch: number
@@ -74,7 +76,7 @@ export class ConnectionStore {
       if (current) return undefined
       return { kind: 'grant', payload: { hostId: `urn:uuid:${randomUUID()}` } }
     })
-    const result = z.object({hostId: z.string().min(1)}).safeParse(record?.kind === 'grant' ? record.payload : undefined)
+    const result = hostIdSchema.safeParse(record?.kind === 'grant' ? record.payload : undefined)
     if (!result.success) throw new Error('ChatGPT 主机标识记录无效。')
     return result.data.hostId
   }

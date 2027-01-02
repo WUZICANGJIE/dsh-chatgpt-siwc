@@ -67,7 +67,7 @@ export class Controller implements SiwcRemote {
     })
   }
   private hydrateState(state: StoredState): StoredState {
-    if (state.accountId) {
+    if (state.accountId && state.capabilities) {
       this.capabilities.hydrate(deriveReplayScope(this.store.profileScope, state.accountId, state.grantEpoch ?? 1), state.capabilities)
     }
     return state
@@ -77,7 +77,9 @@ export class Controller implements SiwcRemote {
   }
   private async connection(signal?: AbortSignal, rejectedAccessToken?: string): Promise<ProviderConnection> {
     const lifetime = this.connectionLifetime.signal
-    const combined = AbortSignal.any([lifetime, this.lifetime.signal, ...(signal ? [signal] : [])])
+    const combined = signal
+      ? AbortSignal.any([lifetime, this.lifetime.signal, signal])
+      : AbortSignal.any([lifetime, this.lifetime.signal])
     combined.throwIfAborted()
     const value = await this.store.connection(combined, rejectedAccessToken)
     combined.throwIfAborted()
@@ -211,14 +213,14 @@ export class Controller implements SiwcRemote {
   async signOut(): Promise<SiwcStatus> {
     return this.serial(async () => {
       const id = await this.store.activeAccountId()
-      if (id) return this.disconnect(id)
+      if (id) return this.disconnect(id, true)
       this.cancelAttempt()
       return this.status()
     })
   }
-  private async disconnect(accountId: string): Promise<SiwcStatus> {
+  private async disconnect(accountId: string, knownActive?: boolean): Promise<SiwcStatus> {
     this.cancelAttempt()
-    const active = await this.store.activeAccountId() === accountId
+    const active = knownActive ?? (await this.store.activeAccountId() === accountId)
     if (active) {
       this.connectionLifetime.abort()
       this.adapter.resetConnections()
@@ -291,6 +293,7 @@ export class Controller implements SiwcRemote {
   }
   async dispose(): Promise<void> {
     this.lifetime.abort()
+    this.connectionLifetime.abort()
     this.adapter.dispose()
     this.attempt?.cancel()
     await this.transition

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import {
   LlmError, offloadedImageText, projectToolUpdates, requestImageHandleText,
   type GenerateOptions, type ContentBlock, type ImageBlock, type ImageAttachmentAccessResolver, type ToolSchema,
@@ -6,19 +5,11 @@ import {
 import { siwcError } from './errors.js'
 import {
   analyzeAssistantReplay, assistantReasoningEffort, emptyReplay,
-  type ReplayContext, type ReplayDiagnosticReason, type ReplayDiagnosticStats, type WireItem,
+  type ReplayContext, type WireItem,
 } from './replay.js'
 import { projectToolCallId, projectTools, toolIdentity, type ToolIdentity } from './tools.js'
 
-export type { ReplayDiagnosticReason, ReplayDiagnosticStats } from './replay.js'
 export type ResolveImage = (block: ImageBlock, signal?: AbortSignal) => Promise<string>
-
-export interface CachePolicyView {
-  mode?: 'implicit'
-  ttl?: '30m' | '12h'
-  breakpointVersion?: number
-  policyHash: string
-}
 
 export interface RequestEnhancements {
   cacheOptions?: {
@@ -26,7 +17,6 @@ export interface RequestEnhancements {
     ttl?: '30m' | '12h'
     comparisonResponseId?: string
     cacheKey?: string
-    breakpointVersion?: number
   }
   toolUpdate?: 'addition-only'
   configurationUpdate?: boolean
@@ -36,17 +26,6 @@ export interface RequestEnhancements {
 export interface RequestProjection {
   body: WireItem
   identities: ToolIdentity[]
-  semanticSettings: WireItem
-  cachePolicy: CachePolicyView
-  replayStats: ReplayDiagnosticStats
-}
-
-function stableHash(value: unknown): string {
-  const serialized = JSON.stringify(value, (_key, item) =>
-    item && typeof item === 'object' && !Array.isArray(item)
-      ? Object.fromEntries(Object.keys(item).sort().map(key => [key, (item as Record<string, unknown>)[key]]))
-      : item) ?? 'null'
-  return createHash('sha256').update(serialized).digest('hex')
 }
 
 async function content(
@@ -68,8 +47,9 @@ async function content(
       result.push({ type: 'input_image', image_url: await image(block, signal) })
     } else if (block.type === 'file') {
       throw new LlmError('文件附件必须由 DSH 投影为文本。', 'UNSUPPORTED_CONTENT')
-    } else if (!['reasoning', 'tool-call', 'tool-addition', 'tool-removal'].includes(block.type)) {
-      throw new LlmError(`不支持的内容类型：${block.type}`, 'UNSUPPORTED_CONTENT')
+    } else if (block.type !== 'reasoning' && block.type !== 'tool-call' &&
+      block.type !== 'tool-addition' && block.type !== 'tool-removal') {
+      throw new LlmError(`不支持的内容类型：${(block as { type: string }).type}`, 'UNSUPPORTED_CONTENT')
     }
   }
   return result
@@ -142,10 +122,6 @@ export async function buildRequest(
   if (options.stop !== undefined) throw siwcError('ChatGPT SIWC 当前不支持 stop。', 'SIWC_UNSUPPORTED_PARAMETER')
   const { messages, tools, identities, useToolAdditions } = resolveToolSet(options, enhancements)
   const input: WireItem[] = []
-  let totalBlocks = 0
-  let nativeBlocks = 0
-  let degradedBlocks = 0
-  const reasonSet = new Set<ReplayDiagnosticReason>()
   let baselineEffort = enhancements?.initialReasoningEffort
   let activeEffort = baselineEffort
 
@@ -164,11 +140,7 @@ export async function buildRequest(
           activeEffort = turnEffort
         }
       }
-      const { replay, native, slotMeta, trustedOrder, reordered, reasons } = analyzeAssistantReplay(message, context)
-      totalBlocks += message.content.length
-      nativeBlocks += native.size
-      degradedBlocks += message.content.length - native.size
-      for (const reason of reasons) reasonSet.add(reason)
+      const { replay, native, slotMeta, trustedOrder, reordered } = analyzeAssistantReplay(message, context)
 
       const projectedItems: { item: WireItem; order: number; partOrder: number; index: number }[] = []
       for (const [i, block] of message.content.entries()) {
@@ -208,10 +180,10 @@ export async function buildRequest(
           projectedItems.push({ ...empty, partOrder: empty.partOrder ?? 0 })
         }
       }
-      if (trustedOrder || (native.size === message.content.length && !reordered)) {
+      if (projectedItems.length > 1 && (trustedOrder || (native.size === message.content.length && !reordered))) {
         projectedItems.sort((a, b) => a.order - b.order || a.partOrder - b.partOrder || a.index - b.index)
       }
-      input.push(...projectedItems.map(projection => projection.item))
+      for (const projection of projectedItems) input.push(projection.item)
       continue
     }
     const converted = await content(message.content, image, options.signal, imageAccess)
@@ -267,39 +239,5 @@ export async function buildRequest(
     }
   }
 
-  const policyBase = {
-    ...(cacheOpts?.mode ? { mode: cacheOpts.mode } : {}),
-    ...(cacheOpts?.ttl ? { ttl: cacheOpts.ttl } : {}),
-    ...(cacheOpts?.breakpointVersion !== undefined ? { breakpointVersion: cacheOpts.breakpointVersion } : {}),
-  }
-  const cachePolicy: CachePolicyView = { ...policyBase, policyHash: stableHash(policyBase) }
-  const {
-    input: _input,
-    stream: _stream,
-    background: _background,
-    store: _store,
-    previous_response_id: _prev,
-    prompt_cache_options: rawPromptCacheOptions,
-    ...restSettings
-  } = body
-  const semanticSettings: WireItem = { ...restSettings }
-  if (rawPromptCacheOptions && typeof rawPromptCacheOptions === 'object') {
-    const { comparison_response_id: _cmp, ...semanticCacheOpts } = rawPromptCacheOptions as WireItem
-    if (Object.keys(semanticCacheOpts).length > 0) {
-      semanticSettings.prompt_cache_options = semanticCacheOpts
-    }
-  }
-
-  return {
-    body,
-    identities,
-    semanticSettings,
-    cachePolicy,
-    replayStats: {
-      totalBlocks,
-      nativeBlocks,
-      degradedBlocks,
-      reasons: [...reasonSet],
-    },
-  }
+  return { body, identities }
 }

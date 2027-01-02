@@ -29,16 +29,20 @@ export function requestCapabilityProbes(body: Record<string, unknown>): Capabili
         .filter(field => fields[field] !== undefined).map(field => `prompt_cache_options.${field}`)],
     })
   }
-  const input = Array.isArray(body.input) ? body.input : []
-  for (const capability of ['configuration_update', 'additional_tools'] as const) {
-    const parameters: string[] = []
-    input.forEach((item: unknown, index) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item) ||
-        (item as Record<string, unknown>).type !== capability) return
+  const input = Array.isArray(body.input) ? body.input : undefined
+  if (input) {
+    let configParams: string[] | undefined
+    let toolParams: string[] | undefined
+    for (let index = 0; index < input.length; index++) {
+      const item = input[index]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       // An invalid nested tool schema or reasoning value does not reject the item type.
-      parameters.push(`input.${index}`, `input.${index}.type`)
-    })
-    if (parameters.length) probes.push({capability, parameters})
+      const type = (item as Record<string, unknown>).type
+      if (type === 'configuration_update') (configParams ??= []).push(`input.${index}`, `input.${index}.type`)
+      else if (type === 'additional_tools') (toolParams ??= []).push(`input.${index}`, `input.${index}.type`)
+    }
+    if (configParams) probes.push({ capability: 'configuration_update', parameters: configParams })
+    if (toolParams) probes.push({ capability: 'additional_tools', parameters: toolParams })
   }
   return probes
 }
@@ -95,10 +99,6 @@ export class CapabilityRegistry {
     return this.get(replayScope, model, capability, projectionVersion).status
   }
 
-  isSupported(replayScope: string, model: string, capability: ProviderCapability): boolean {
-    return this.status(replayScope, model, capability) === 'supported'
-  }
-
   isAllowed(replayScope: string, model: string, capability: ProviderCapability): boolean {
     return this.status(replayScope, model, capability) !== 'unsupported'
   }
@@ -130,14 +130,6 @@ export class CapabilityRegistry {
     return true
   }
 
-  selectProbeCandidate(
-    replayScope: string,
-    model: string,
-    candidates: readonly ProviderCapability[] = PROVIDER_CAPABILITIES,
-  ): ProviderCapability | undefined {
-    return candidates.find(capability => this.status(replayScope, model, capability) === 'unknown')
-  }
-
   hydrate(replayScope: string, capabilities?: Record<string, Record<string, CapabilityEntry>>): void {
     if (!capabilities) return
     for (const [model, perModel] of Object.entries(capabilities)) {
@@ -146,16 +138,5 @@ export class CapabilityRegistry {
         if (entry) this.entries.set(this.key(replayScope, model, capability), entry)
       }
     }
-  }
-
-  invalidateScope(replayScope: string): void {
-    const prefix = `${replayScope}\0`
-    for (const key of this.entries.keys()) {
-      if (key.startsWith(prefix)) this.entries.delete(key)
-    }
-  }
-
-  clear(): void {
-    this.entries.clear()
   }
 }

@@ -24,25 +24,42 @@ function compareNames(left: string, right: string): number {
 function stableSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stableSchema)
   if (!value || typeof value !== 'object') return value
-  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => compareNames(a, b))
-    .map(([key, child]) => [key, stableSchema(child)]))
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  for (let i = 1; i < keys.length; i++) {
+    if (keys[i - 1] > keys[i]) { keys.sort(compareNames); break }
+  }
+  const result: Record<string, unknown> = {}
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    const child = stableSchema(record[key])
+    if (key === '__proto__') {
+      Object.defineProperty(result, key, { value: child, enumerable: true, writable: true, configurable: true })
+    } else {
+      result[key] = child
+    }
+  }
+  return result
 }
 
 export function projectTools(tools: readonly ToolSchema[] = []) {
+  if (!tools.length) return { identities: [], tools: [] }
   const ordered = [...tools].sort((a, b) => compareNames(a.name, b.name))
-  const identities = ordered.map(tool => toolIdentity(tool.name))
-  if (new Set(identities.map(tool => tool.original)).size !== tools.length) {
-    throw siwcError('DSH 工具名必须唯一。', 'SIWC_TOOL_NAME_COLLISION')
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i].name === ordered[i - 1].name) {
+      throw siwcError('DSH 工具名必须唯一。', 'SIWC_TOOL_NAME_COLLISION')
+    }
   }
+  const identities = ordered.map(tool => toolIdentity(tool.name))
   return {
     identities,
-    tools: tools.length ? [{
+    tools: [{
       type: 'namespace', name: 'dsh', description: 'Tools provided by the DSH runtime.',
       tools: ordered.map((tool, i) => ({
         type: 'function', name: identities[i].name, description: tool.description,
         parameters: stableSchema(tool.parameters), strict: false,
       })),
-    }] : [],
+    }],
   }
 }
 

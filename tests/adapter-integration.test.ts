@@ -264,6 +264,76 @@ test('adapter forwards normalized protocol usage once without local recording', 
   } finally { adapter.dispose() }
 })
 
+test('adapter evaluates attributionHeaders on demand when DSH_USER_AGENT_SUFFIX changes at runtime', async () => {
+  const originalSuffix = process.env.DSH_USER_AGENT_SUFFIX
+  const userAgents: string[] = []
+  const server = await fixture()
+  const adapter = new ChatGPTSiwcAdapter(dependencies({
+    socketFactory: server.socketFactory,
+    fetch: async (input, init) => {
+      userAgents.push(new Headers(init?.headers).get('user-agent') ?? '')
+      if (String(input).endsWith('/models')) return catalog()
+      return sse('http-ua')
+    },
+  }))
+  try {
+    process.env.DSH_USER_AGENT_SUFFIX = 'runtime-ua-1'
+    await adapter.refreshModels()
+    await assembled(adapter, options({ sessionId: undefined }))
+    await assembled(adapter, options())
+    assert.ok(userAgents.every(ua => ua.includes('runtime-ua-1')))
+    assert.ok(String(server.headers[0]['user-agent'] ?? '').includes('runtime-ua-1'))
+
+    process.env.DSH_USER_AGENT_SUFFIX = 'runtime-ua-2'
+    adapter.resetConnections()
+    await adapter.refreshModels()
+    await assembled(adapter, options({ sessionId: undefined }))
+    await assembled(adapter, options())
+    assert.ok(userAgents.slice(-2).every(ua => ua.includes('runtime-ua-2')))
+    assert.ok(String(server.headers[1]['user-agent'] ?? '').includes('runtime-ua-2'))
+  } finally {
+    if (originalSuffix === undefined) delete process.env.DSH_USER_AGENT_SUFFIX
+    else process.env.DSH_USER_AGENT_SUFFIX = originalSuffix
+    adapter.dispose()
+    await server.close()
+  }
+})
+
+test('invalid DSH_USER_AGENT_SUFFIX after warming does not leak active sessions and recovers cleanly', async () => {
+  const originalSuffix = process.env.DSH_USER_AGENT_SUFFIX
+  const server = await fixture()
+  let durable: Message[] = []
+  const storage = {
+    get: () => ({ deriveMessages: () => durable }),
+    flush: async () => true,
+  } as unknown as Pick<SessionStore, 'get' | 'flush'>
+  const adapter = new ChatGPTSiwcAdapter(dependencies({
+    socketFactory: server.socketFactory,
+    confirmedResponses: (request, context, candidateResponseIds) => confirmedResponses(storage, request, context, candidateResponseIds),
+  }))
+  try {
+    delete process.env.DSH_USER_AGENT_SUFFIX
+    const first = await assembled(adapter)
+    durable = [first]
+    assert.equal(server.headers.length, 1)
+
+    process.env.DSH_USER_AGENT_SUFFIX = 'invalid suffix'
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(assembled(adapter, options({ messages: [initial, first, followup] })), /DSH_USER_AGENT_SUFFIX/)
+    }
+
+    delete process.env.DSH_USER_AGENT_SUFFIX
+    await assembled(adapter, options({ messages: [initial, first, followup] }))
+    assert.equal(server.headers.length, 1)
+    assert.equal(server.messages[1].previous_response_id, 'response-1')
+  } finally {
+    if (originalSuffix === undefined) delete process.env.DSH_USER_AGENT_SUFFIX
+    else process.env.DSH_USER_AGENT_SUFFIX = originalSuffix
+    adapter.dispose()
+    await server.close()
+  }
+})
+
 test('adapter skips durability flush when cold and scopes confirmation to the active socket baseline', async () => {
   const server = await fixture()
   let durable: Message[] = []
@@ -275,9 +345,9 @@ test('adapter skips durability flush when cold and scopes confirmation to the ac
   } as unknown as Pick<SessionStore, 'get' | 'flush'>
   const adapter = new ChatGPTSiwcAdapter(dependencies({
     socketFactory: server.socketFactory,
-    confirmedResponses: (request, context, observe, candidateResponseIds) => {
+    confirmedResponses: (request, context, candidateResponseIds) => {
       requestedCandidates.push(candidateResponseIds ? [...candidateResponseIds] : undefined)
-      return confirmedResponses(storage, request, context, observe, candidateResponseIds)
+      return confirmedResponses(storage, request, context, candidateResponseIds)
     },
   }))
   try {

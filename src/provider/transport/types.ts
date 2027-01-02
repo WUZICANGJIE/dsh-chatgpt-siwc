@@ -74,7 +74,7 @@ export interface TransportRequest {
 export interface TransportOptions {
   http(body: Record<string, unknown>, headers: Record<string, string>, signal: AbortSignal | undefined, connectionId: string, budget?: AttemptBudget): Promise<Response>
   socketFactory?: SocketFactory
-  headers?: Record<string, string>
+  headers?: Record<string, string> | (() => Record<string, string>)
   /** Idle capacity override; the default retains up to 32 connections. */
   maxIdle?: number
   /** Optional idle expiry; by default invalidation and socket closure end reuse. */

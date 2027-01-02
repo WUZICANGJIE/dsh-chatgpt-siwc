@@ -30,17 +30,25 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
       let start = 0
       let newline: number
       while ((newline = chunk.indexOf('\n', start)) !== -1) {
-        const line = (partial + chunk.slice(start, newline)).replace(/\r$/, '')
-        partial = ''
+        let end = newline
+        if (end > start && chunk.charCodeAt(end - 1) === 13) end--
+        let line: string
+        if (partial.length === 0) {
+          line = chunk.slice(start, end)
+        } else {
+          line = partial + chunk.slice(start, end)
+          partial = ''
+          if (newline === start && line.endsWith('\r')) line = line.slice(0, -1)
+        }
         start = newline + 1
         if (line.startsWith('data:')) {
-          const value = line.slice(5).replace(/^ /, '')
+          const value = line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5)
           dataSize += value.length
           data.push(value)
         }
         if (line !== '' || data.length === 0) continue
-        const payload = data.join('\n')
-        data = []
+        const payload = data.length === 1 ? data[0] : data.join('\n')
+        data.length = 0
         dataSize = 0
         if (payload === '[DONE]') continue
         let event: unknown
@@ -50,7 +58,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal?: Abo
         if (!event || typeof event !== 'object') throw siwcError('ChatGPT SSE 事件格式错误。', 'SIWC_INVALID_STREAM')
         yield event as Record<string, unknown>
       }
-      partial += chunk.slice(start)
+      if (start < chunk.length) partial += start === 0 ? chunk : chunk.slice(start)
       if (next.done) return
     }
   } finally {

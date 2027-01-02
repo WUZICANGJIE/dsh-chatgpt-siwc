@@ -10,11 +10,19 @@ import { checkResponse, ProviderError, siwcError } from './errors.js'
 import { auxiliaryLimits, buildRequest, type RequestEnhancements, type ResolveImage } from './request.js'
 import { parseEvents } from './stream.js'
 import { readResponseEvents } from './sse.js'
-import type { DurabilityDiagnostic } from './durability.js'
 import type { ReplayContext } from './replay.js'
 import { requestSessionId, resolveReplayScope } from './session.js'
 import { authenticatedFetch } from './http.js'
 import { createAttemptBudget, ResponsesTransport, type AttemptBudget, type SocketFactory } from './transport/index.js'
+
+const DEFAULT_RETRY_POLICY = (() => {
+  const policy = resolveRetryPolicy(undefined, 'chatgpt-siwc.retryPolicy')
+  if (policy.mode !== 'normal') return policy
+  return Object.freeze({
+    ...policy,
+    retryableCodes: Object.freeze([...policy.retryableCodes, 'SIWC_SOCKET_INTERRUPTED']),
+  })
+})()
 
 export interface ProviderConnection {
   id: string; accountId?: string; grantEpoch?: number; activeGeneration?: number; credentialGeneration?: number
@@ -39,7 +47,6 @@ export interface ProviderDependencies {
   confirmedResponses?(
     options: GenerateOptions<string>,
     context: ReplayContext,
-    observe?: (value: DurabilityDiagnostic) => void,
     candidateResponseIds?: ReadonlySet<string>,
   ): Promise<ReadonlySet<string>>
   websocket?: boolean
@@ -58,20 +65,13 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
     this.fetcher = dependencies.fetch ?? fetch
     this.capabilities = dependencies.capabilities ?? new CapabilityRegistry()
     this.transport = new ResponsesTransport({
-      headers: attributionHeaders(), socketFactory: dependencies.socketFactory,
+      headers: () => attributionHeaders(), socketFactory: dependencies.socketFactory,
       http: (body, headers, signal, connectionId, budget) => this.http(body, headers, signal, connectionId, budget),
     })
   }
 
   override providerInfo(provider: string) { return { id: provider, name: 'ChatGPT' } }
-  override providerRetryPolicy() {
-    const policy = resolveRetryPolicy(undefined, 'chatgpt-siwc.retryPolicy')
-    if (policy.mode !== 'normal') return policy
-    return Object.freeze({
-      ...policy,
-      retryableCodes: Object.freeze([...policy.retryableCodes, 'SIWC_SOCKET_INTERRUPTED']),
-    })
-  }
+  override providerRetryPolicy() { return DEFAULT_RETRY_POLICY }
   cachedModels(connectionId: string) { return this.catalogs.get(connectionId) }
   clearModels(): void { this.catalogs.clear(); this.listing = undefined }
   resetConnections(): void { this.transport.invalidate() }
@@ -197,7 +197,7 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
         ? this.transport.baselineResponseId(connection.id, sessionId, connection.accessToken, connection.credentialGeneration)
         : undefined
       const confirmedResponseIds = baselineId !== undefined
-        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context, undefined, new Set([baselineId]))
+        ? await this.dependencies.confirmedResponses?.({ ...options, signal }, context, new Set([baselineId]))
         : undefined
       signal?.throwIfAborted()
       const budget = createAttemptBudget()
@@ -209,9 +209,9 @@ export class ChatGPTSiwcAdapter extends LlmAdapter {
         )
         let observedOutput = false
         let sentCapabilities: CapabilityProbe[] = []
-        const onRequestBody = (wireBody: Record<string, unknown>) => {
+        const onRequestBody = enhancements ? (wireBody: Record<string, unknown>) => {
           sentCapabilities = requestCapabilityProbes(wireBody)
-        }
+        } : undefined
         try {
           stage = 'stream'
           const events = useSocket
@@ -350,6 +350,7 @@ function validateCapabilities(model: CatalogModel, options: GenerateOptions<stri
 }
 
 function combineSignals(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined {
-  const signals = [first, second].filter((signal): signal is AbortSignal => signal !== undefined)
-  return signals.length ? AbortSignal.any(signals) : undefined
+  if (!first) return second
+  if (!second || first === second) return first
+  return AbortSignal.any([first, second])
 }

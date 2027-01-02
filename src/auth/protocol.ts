@@ -1,7 +1,7 @@
 import { createLocalJWKSet, jwtVerify, type JWTPayload, type JSONWebKeySet } from 'jose';
 import { AuthError, ISSUER, RESOURCE, type Credential, type Registration } from './types.js';
 
-interface Discovery {
+export interface Discovery {
   issuer: string;
   authorization_endpoint: string;
   token_endpoint: string;
@@ -52,8 +52,8 @@ export class AuthProtocol {
     return value as unknown as Discovery;
   }
 
-  async exchange(fields: Record<string, string>, signal?: AbortSignal): Promise<TokenSet> {
-    const discovery = await this.discovery(signal);
+  async exchange(fields: Record<string, string>, signal?: AbortSignal, discovered?: Discovery): Promise<TokenSet> {
+    const discovery = discovered ?? await this.discovery(signal);
     const value = await this.json(discovery.token_endpoint, {
       method: 'POST', signal, body: new URLSearchParams({ ...fields, resource: RESOURCE }),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -69,9 +69,9 @@ export class AuthProtocol {
     return value as unknown as TokenSet;
   }
 
-  async identity(idToken: string, clientId: string, nonce?: string, signal?: AbortSignal): Promise<JWTPayload> {
+  async identity(idToken: string, clientId: string, nonce?: string, signal?: AbortSignal, discovered?: Discovery): Promise<JWTPayload> {
     try {
-      const discovery = await this.discovery(signal);
+      const discovery = discovered ?? await this.discovery(signal);
       const jwks = await this.json(discovery.jwks_uri, { signal });
       if (!object(jwks) || !Array.isArray(jwks.keys)) {
         throw new AuthError('invalid_response', 'OpenAI 的签名密钥格式无效。');

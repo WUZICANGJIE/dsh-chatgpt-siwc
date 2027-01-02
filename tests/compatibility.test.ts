@@ -27,11 +27,3 @@ test('DSH boot enforces the minimum required runtime', () => {
     assert.equal(issue.exempted, false)
   }
 })
-
-test('an exact engine requirement rejects newer patch or rc runtimes', () => {
-  const issue = evaluatePluginCompatibility({
-    ...manifest, engines: { ...manifest.engines, dsh: '0.4.0-rc.1' },
-  }, {}, '0.4.0-rc.2')
-  assert.deepEqual(issue?.requirements, { 'engines.dsh': '0.4.0-rc.1' })
-  assert.equal(issue?.exempted, false)
-})

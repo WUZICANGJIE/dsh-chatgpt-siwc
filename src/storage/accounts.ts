@@ -33,10 +33,10 @@ const preferences = z.object({authorizedSessions: z.array(z.string()), allowBack
 const account = preferences.extend({id: z.string().min(1), registration: registration.optional(), credential: credential.optional()})
 const legacy = preferences.extend({schemaVersion: z.literal(1), revision: z.number().int().nonnegative(),
   registration: registration.optional(), credential: credential.optional()})
-const schema = z.object({schemaVersion: z.literal(3), revision: z.number().int().nonnegative(),
+const currentSchema = z.object({schemaVersion: z.union([z.literal(2), z.literal(3)]), revision: z.number().int().nonnegative(),
   activeAccountId: z.string().optional(), accounts: z.array(account), defaults: preferences})
 export type Account = z.infer<typeof account>
-export type AccountState = z.infer<typeof schema>
+export type AccountState = Omit<z.infer<typeof currentSchema>, 'schemaVersion'> & {schemaVersion: 3}
 export type StoredState = z.infer<typeof legacy> & {accountId?: string; activeGeneration: number}
 export type CapabilityStatus = z.infer<typeof capabilityStatus>
 export type CapabilityEntry = z.infer<typeof capabilityEntry>
@@ -81,7 +81,7 @@ function ensureAccountGenerations(state: AccountState): AccountState {
 export function decode(record: CredentialRecord | undefined): AccountState {
   if (!record) return {schemaVersion: 3, revision: 0, accounts: [], defaults: emptyPreferences()}
   if (record.kind !== 'grant') throw new Error('ChatGPT 凭据记录格式不匹配。')
-  const current = z.union([schema, schema.extend({schemaVersion: z.literal(2)})]).safeParse(record.payload)
+  const current = currentSchema.safeParse(record.payload)
   if (current.success) {
     const state = current.data
     if ((state.activeAccountId && !state.accounts.some(value => value.id === state.activeAccountId)) ||

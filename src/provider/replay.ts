@@ -17,11 +17,6 @@ export interface NativeItemProjection {
   visibleParts: readonly { blockIndex: number; partIndex: number; blockFingerprint: string }[]
 }
 export interface ReplayProjection { item: WireItem; index: number; order: number; partOrder?: number }
-export type ReplayDiagnosticReason =
-  | 'intact' | 'edited' | 'compacted' | 'reordered' | 'scope-changed' | 'model-changed' | 'missing-metadata'
-export interface ReplayDiagnosticStats {
-  totalBlocks: number; nativeBlocks: number; degradedBlocks: number; reasons: ReplayDiagnosticReason[]
-}
 
 export function fingerprint(block: ContentBlock): string {
   return createHash('sha256').update(JSON.stringify(block)).digest('hex')
@@ -127,7 +122,9 @@ export function replayEnvelope(context: ReplayContext, blocks: ReplayBlock[], re
 export function assistantReasoningEffort(message: AssistantMessage, context: ReplayContext): string | undefined {
   if (message.source?.provider !== 'chatgpt-siwc') return undefined
   const response = (message.source.replayState as ReplayEnvelope | undefined)?.response as Record<string, unknown> | undefined
-  if (!response || typeof response !== 'object' || ![1, 2, 3].includes(Number(response.version))) return undefined
+  if (!response || typeof response !== 'object') return undefined
+  const version = Number(response.version)
+  if (version !== 1 && version !== 2 && version !== 3) return undefined
   if (!scopeMatches(response, context) || response.model !== context.model) return undefined
   return typeof response.reasoningEffort === 'string' && response.reasoningEffort ? response.reasoningEffort : undefined
 }
@@ -152,27 +149,44 @@ function validReasoningSummary(summary: unknown): summary is WireItem[] {
     Boolean(part) && typeof part === 'object' && (part as WireItem).type === 'summary_text' && typeof (part as WireItem).text === 'string')
 }
 
-function itemMatchesBlocks(item: WireItem, blocks: readonly ContentBlock[], saved: ReplayBlock): boolean {
+function isIdentityIndices(indices: readonly number[], length: number): boolean {
+  if (indices.length !== length) return false
+  for (let i = 0; i < length; i++) if (indices[i] !== i) return false
+  return true
+}
+
+function itemMatchesBlocks(
+  item: WireItem,
+  content: readonly ContentBlock[],
+  indices: readonly number[],
+  saved: ReplayBlock,
+): boolean {
   if (item.type === 'message') {
     if (item.role !== 'assistant' || !Array.isArray(item.content)) return false
     const parts = item.content as unknown[]
-    if (!parts.every(isValidMessagePart) || !blocks.every(block => block.type === 'text')) return false
-    const blockTexts = blocks.map(block => (block as { text: string }).text)
-    if (parts.length === blocks.length && (!saved.visiblePartIndices || sameSequence(saved.visiblePartIndices, parts.map((_, i) => i)))) {
-      return sameSequence(blockTexts, parts.map(partText))
+    for (let i = 0; i < parts.length; i++) if (!isValidMessagePart(parts[i])) return false
+    for (let i = 0; i < indices.length; i++) if (content[indices[i]].type !== 'text') return false
+    if (parts.length === indices.length && (!saved.visiblePartIndices || isIdentityIndices(saved.visiblePartIndices, parts.length))) {
+      for (let i = 0; i < parts.length; i++) {
+        if (partText(parts[i] as WireItem) !== (content[indices[i]] as { text: string }).text) return false
+      }
+      return true
     }
     if (!saved.itemFingerprints) return false
-    const nonEmptyIndices: number[] = []
-    const nonEmptyTexts: string[] = []
-    parts.forEach((part, index) => {
-      const text = partText(part)
-      if (text.length > 0) { nonEmptyIndices.push(index); nonEmptyTexts.push(text) }
-    })
-    if (saved.visiblePartIndices && !sameSequence(saved.visiblePartIndices, nonEmptyIndices)) return false
-    return sameSequence(blockTexts, nonEmptyTexts)
+    let visible = 0
+    for (let index = 0; index < parts.length; index++) {
+      const text = partText(parts[index] as WireItem)
+      if (text.length === 0) continue
+      if (visible >= indices.length) return false
+      if (saved.visiblePartIndices && saved.visiblePartIndices[visible] !== index) return false
+      if ((content[indices[visible]] as { text: string }).text !== text) return false
+      visible++
+    }
+    if (saved.visiblePartIndices && saved.visiblePartIndices.length !== visible) return false
+    return visible === indices.length
   }
-  if (blocks.length !== 1) return false
-  const block = blocks[0]
+  if (indices.length !== 1) return false
+  const block = content[indices[0]]
   if (item.type === 'reasoning' && block.type === 'reasoning') {
     if (item.summary !== undefined && !validReasoningSummary(item.summary)) return false
     if (!saved.itemFingerprints) {
@@ -193,17 +207,32 @@ function nativeReplay(message: AssistantMessage, replay: readonly (ReplayBlock |
   for (const indices of groups.values()) {
     const first = indices[0]
     const saved = replay[first]!
-    const members = indices.map(index => replay[index]!)
-    if (members.some(member => member.item !== saved.item)) {
-      const serialized = JSON.stringify(saved.item)
-      if (members.some(member => member.item !== saved.item && JSON.stringify(member.item) !== serialized)) continue
+    let serialized: string | undefined
+    let itemsAgree = true
+    for (let k = 1; k < indices.length; k++) {
+      const member = replay[indices[k]]!
+      if (member.item === saved.item) continue
+      serialized ??= JSON.stringify(saved.item)
+      if (JSON.stringify(member.item) !== serialized) { itemsAgree = false; break }
     }
-    if (saved.itemFingerprints && (!members.every(member => member.itemFingerprints &&
-      sameSequence(member.itemFingerprints, saved.itemFingerprints!)) ||
-      !sameSequence(members.map(member => member.fingerprint), saved.itemFingerprints))) continue
-    if (!itemMatchesBlocks(saved.item, indices.map(index => message.content[index]), saved)) continue
+    if (!itemsAgree) continue
+    if (saved.itemFingerprints) {
+      if (saved.itemFingerprints.length !== indices.length) continue
+      let fingerprintsMatch = true
+      for (let k = 0; k < indices.length; k++) {
+        const member = replay[indices[k]]!
+        if (member.fingerprint !== saved.itemFingerprints[k] ||
+          !member.itemFingerprints ||
+          !sameSequence(member.itemFingerprints, saved.itemFingerprints)) {
+          fingerprintsMatch = false
+          break
+        }
+      }
+      if (!fingerprintsMatch) continue
+    }
+    if (!itemMatchesBlocks(saved.item, message.content, indices, saved)) continue
     const projection: ReplayProjection = { item: saved.item, index: first, order: saved.outputIndex ?? first, partOrder: saved.partIndex ?? 0 }
-    for (const index of indices) result.set(index, projection)
+    for (let k = 0; k < indices.length; k++) result.set(indices[k], projection)
   }
   return result
 }
@@ -216,16 +245,33 @@ export function emptyReplay(
   if (!message.content.length || native.size !== message.content.length) return []
   const envelope = message.source.replayState as ReplayEnvelope | undefined
   const response = envelope?.response && typeof envelope.response === 'object' ? envelope.response as Record<string, unknown> : undefined
-  if (!Array.isArray(response?.blockFingerprints) || !response.blockFingerprints.every((v): v is string => typeof v === 'string')) return []
-  if (!sameSequence(replay.map(block => block?.fingerprint ?? ''), response.blockFingerprints)) return []
-  const rawEmpty = Array.isArray(response.emptyItems) ? response.emptyItems
-    : Array.isArray(response.nativeItems) ? response.nativeItems.filter(e =>
-      e && typeof e === 'object' && Array.isArray((e as NativeItemProjection).visibleParts) && (e as NativeItemProjection).visibleParts.length === 0)
-      : undefined
+  if (!response) return []
+  let rawEmpty: readonly unknown[] | undefined
+  if (Array.isArray(response.emptyItems)) {
+    rawEmpty = response.emptyItems
+  } else if (Array.isArray(response.nativeItems)) {
+    let collected: unknown[] | undefined
+    for (const entry of response.nativeItems) {
+      if (entry && typeof entry === 'object' && Array.isArray((entry as NativeItemProjection).visibleParts) &&
+        (entry as NativeItemProjection).visibleParts.length === 0) {
+        (collected ??= []).push(entry)
+      }
+    }
+    rawEmpty = collected
+  }
   if (!rawEmpty?.length) return []
-  const usedIndices = new Set(replay.map(block => block?.outputIndex).filter((index): index is number => index !== undefined))
+  if (!Array.isArray(response.blockFingerprints) || response.blockFingerprints.length !== replay.length) return []
+  for (let i = 0; i < replay.length; i++) {
+    const expected = response.blockFingerprints[i]
+    if (typeof expected !== 'string' || (replay[i]?.fingerprint ?? '') !== expected) return []
+  }
+  const usedIndices = new Set<number>()
+  for (const block of replay) {
+    if (block?.outputIndex !== undefined) usedIndices.add(block.outputIndex)
+  }
   const projections: ReplayProjection[] = []
-  for (const [offset, raw] of rawEmpty.entries()) {
+  for (let offset = 0; offset < rawEmpty.length; offset++) {
+    const raw = rawEmpty[offset]
     if (!raw || typeof raw !== 'object') return []
     const entry = raw as Partial<EmptyOutput>
     if (!Number.isSafeInteger(entry.outputIndex) || entry.outputIndex! < 0 || usedIndices.has(entry.outputIndex!)) return []
@@ -264,27 +310,75 @@ function matchFingerprintSlots(currentFps: readonly string[], candidates: readon
   return { slots, used, nonMonotonic }
 }
 
+function dropSeparatedGroups(native: Map<number, ReplayProjection>): void {
+  const previousIndices = new Map<ReplayProjection, number>()
+  const separatedGroups = new Set<ReplayProjection>()
+  for (const [index, projection] of native) {
+    const previousIndex = previousIndices.get(projection)
+    if (previousIndex !== undefined && index !== previousIndex + 1) separatedGroups.add(projection)
+    previousIndices.set(projection, index)
+  }
+  for (const [index, projection] of native) {
+    if (separatedGroups.has(projection)) native.delete(index)
+  }
+}
+
 export function analyzeAssistantReplay(message: AssistantMessage, context: ReplayContext) {
-  const emptyResult = (reason: ReplayDiagnosticReason) => ({
+  const emptyResult = {
     replay: [] as (ReplayBlock | undefined)[], native: new Map<number, ReplayProjection>(),
-    slotMeta: [] as (ReplayBlock | undefined)[], trustedOrder: false, reordered: false, reasons: [reason],
-  })
+    slotMeta: [] as (ReplayBlock | undefined)[], trustedOrder: false, reordered: false,
+  }
   const envelope = message.source.replayState as ReplayEnvelope | undefined
   const response = envelope?.response && typeof envelope.response === 'object' ? envelope.response as Record<string, unknown> : undefined
   const rawBlocks = Array.isArray(envelope?.blocks) ? envelope.blocks : undefined
-  if (!envelope || !response || ![1, 2, 3].includes(Number(response.version)) || !rawBlocks) return emptyResult('missing-metadata')
-  if (response.model !== context.model) return emptyResult('model-changed')
-  if (!scopeMatches(response, context)) return emptyResult('scope-changed')
+  const version = Number(response?.version)
+  if (!envelope || !response || (version !== 1 && version !== 2 && version !== 3) || !rawBlocks) return emptyResult
+  if (response.model !== context.model || !scopeMatches(response, context)) return emptyResult
 
-  const currentFps = message.content.map(fingerprint)
+  const count = message.content.length
+  const currentFps: string[] = new Array(count)
+  let allExact = rawBlocks.length === count
+  let allValidOrder = allExact
+  for (let i = 0; i < count; i++) {
+    const fp = fingerprint(message.content[i])
+    currentFps[i] = fp
+    if (allExact) {
+      const value = rawBlocks[i]
+      if (!value || typeof value !== 'object') {
+        allExact = false
+        allValidOrder = false
+      } else {
+        const block = value as ReplayBlock
+        if (block.fingerprint !== fp || !block.item || typeof block.item !== 'object') {
+          allExact = false
+          allValidOrder = false
+        } else if (allValidOrder && (!Number.isSafeInteger(block.outputIndex) || block.outputIndex! < 0)) {
+          allValidOrder = false
+        }
+      }
+    }
+  }
+
+  const rawRefFps = Array.isArray(response.blockFingerprints) ? response.blockFingerprints : undefined
+  const hasValidRefFps = rawRefFps !== undefined && rawRefFps.every((v): v is string => typeof v === 'string')
+  const refMatches = hasValidRefFps && sameSequence(currentFps, rawRefFps)
+
+  // Fast path: intact message with all fingerprints matching in place.
+  if (allExact && (refMatches || !hasValidRefFps)) {
+    const replay = rawBlocks as ReplayBlock[]
+    const native = nativeReplay(message, replay)
+    if (!allValidOrder && native.size !== count) dropSeparatedGroups(native)
+    return { replay, native, slotMeta: replay, trustedOrder: allValidOrder, reordered: false }
+  }
+
   const rawFps = rawBlocks.map(b => b && typeof b === 'object' && typeof (b as ReplayBlock).fingerprint === 'string' ? (b as ReplayBlock).fingerprint : undefined)
-  const refFps = Array.isArray(response.blockFingerprints) && response.blockFingerprints.every((v): v is string => typeof v === 'string') ? response.blockFingerprints : rawFps
+  const refFps = hasValidRefFps ? rawRefFps : rawFps
   const rawMatch = matchFingerprintSlots(currentFps, rawFps)
-  const displaced = rawBlocks.length === currentFps.length && rawMatch.slots.some((s, i) => s !== undefined && s !== i)
+  const displaced = rawBlocks.length === count && rawMatch.slots.some((s, i) => s !== undefined && s !== i)
   const reordered = rawMatch.nonMonotonic || displaced ||
-    (refFps !== rawFps && !sameSequence(currentFps, refFps) && matchFingerprintSlots(currentFps, refFps).nonMonotonic)
-  const unmatchedCount = currentFps.length - rawMatch.used.size
-  if (!reordered && rawBlocks.length === currentFps.length && unmatchedCount === 1) {
+    (refFps !== rawFps && !refMatches && matchFingerprintSlots(currentFps, refFps).nonMonotonic)
+  const unmatchedCount = count - rawMatch.used.size
+  if (!reordered && rawBlocks.length === count && unmatchedCount === 1) {
     rawMatch.slots.forEach((s, i) => { if (s === undefined && !rawMatch.used.has(i)) { rawMatch.slots[i] = i; rawMatch.used.add(i) } })
   }
   const slotMeta = rawMatch.slots.map(idx => {
@@ -297,41 +391,6 @@ export function analyzeAssistantReplay(message: AssistantMessage, context: Repla
     slotMeta.every(m => m !== undefined && Number.isSafeInteger(m.outputIndex) && m.outputIndex! >= 0)
   // Without trustworthy wire order, merging separated blocks into one native item
   // would move content across the intervening blocks in DSH's current history.
-  if (!trustedOrder && (reordered || native.size !== currentFps.length)) {
-    const previousIndices = new Map<ReplayProjection, number>()
-    const separatedGroups = new Set<ReplayProjection>()
-    for (const [index, projection] of native) {
-      const previousIndex = previousIndices.get(projection)
-      if (previousIndex !== undefined && index !== previousIndex + 1) separatedGroups.add(projection)
-      previousIndices.set(projection, index)
-    }
-    for (const [index, projection] of native) {
-      if (separatedGroups.has(projection)) native.delete(index)
-    }
-  }
-  let groupSizes: Map<string, number> | undefined
-  const groupShortened = rawBlocks.some(b => {
-    if (!b || typeof b !== 'object' || !Array.isArray((b as ReplayBlock).itemFingerprints)) return false
-    const key = itemKey(b as ReplayBlock)
-    if (!key) return false
-    if (!groupSizes) {
-      groupSizes = new Map()
-      for (const raw of rawBlocks) {
-        if (!raw || typeof raw !== 'object') continue
-        const group = itemKey(raw as ReplayBlock)
-        if (group) groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1)
-      }
-    }
-    return groupSizes.get(key)! < (b as ReplayBlock).itemFingerprints!.length
-  })
-  const compacted = rawBlocks.length !== currentFps.length || currentFps.length < refFps.length || groupShortened
-  const edited = !reordered && ((rawBlocks.length === currentFps.length && currentFps.some((fp, i) => rawFps[i] !== fp)) ||
-    (!compacted && native.size < currentFps.length && replay.every(b => b !== undefined)))
-  const reasons: ReplayDiagnosticReason[] = []
-  if (reordered) reasons.push('reordered')
-  if (compacted) reasons.push('compacted')
-  if (edited) reasons.push('edited')
-  if (native.size === currentFps.length && !compacted && !reordered) reasons.push('intact')
-  if (!reasons.length) reasons.push('missing-metadata')
-  return { replay, native, slotMeta, trustedOrder, reordered, reasons }
+  if (!trustedOrder && (reordered || native.size !== count)) dropSeparatedGroups(native)
+  return { replay, native, slotMeta, trustedOrder, reordered }
 }

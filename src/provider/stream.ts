@@ -6,6 +6,8 @@ import { resolveTool, type ToolIdentity } from './tools.js'
 import { providerError, siwcError } from './errors.js'
 import { readEvents } from './sse.js'
 
+const EMPTY_CHUNKS: readonly StreamChunk[] = Object.freeze([])
+
 interface ActiveBlock {
   index: number
   output: number
@@ -63,12 +65,17 @@ export async function* parseEvents(
   const completedReasoning = new Set<number>()
   const summaries = new Map<number, ReasoningSummary>()
   let completed = false
-  const open = (output: number, kind: 'text' | 'reasoning' | 'tool-call', part = 0): [ActiveBlock, StreamChunk[]] => {
+  const partKey = (kind: 'text' | 'reasoning' | 'tool-call', part: number): string => {
+    if (kind === 'reasoning') return 'reasoning:0'
+    if (part === 0) return kind === 'text' ? 'text:0' : 'tool-call:0'
+    return `${kind}:${part}`
+  }
+  const open = (output: number, kind: 'text' | 'reasoning' | 'tool-call', part = 0): [ActiveBlock, readonly StreamChunk[]] => {
     const normalizedPart = kind === 'reasoning' ? 0 : part
-    const key = `${kind}:${normalizedPart}`
+    const key = partKey(kind, normalizedPart)
     let parts = byOutput.get(output)
     const existing = parts?.get(key)
-    if (existing) return [existing, []]
+    if (existing) return [existing, EMPTY_CHUNKS]
     const item = items.get(output) ?? {}
     let content: ContentBlock
     let tool: ToolIdentity | undefined
@@ -88,21 +95,21 @@ export async function* parseEvents(
     blocks.push(block)
     return [block, [{ type: 'block-start', index: block.index, blockType: content.type }]]
   }
-  const close = (block: ActiveBlock): StreamChunk[] => {
-    if (block.closed) return []
+  const close = (block: ActiveBlock): readonly StreamChunk[] => {
+    if (block.closed) return EMPTY_CHUNKS
     block.closed = true
     return [{ type: 'block-end', index: block.index, block: block.block }]
   }
   const flushReasoning = (beforeOutput: number): StreamChunk[] => {
+    if (!completedReasoning.size) return EMPTY_CHUNKS as StreamChunk[]
     const chunks: StreamChunk[] = []
-    if (!completedReasoning.size) return chunks
     for (const index of [...completedReasoning].sort((a, b) => a - b)) {
       if (index >= beforeOutput) continue
       completedReasoning.delete(index)
       const item = items.get(index)
       if (!item || item.type !== 'reasoning') continue
       const [block, start] = open(index, 'reasoning')
-      chunks.push(...start)
+      if (start.length) chunks.push(...start)
       block.item = item
       chunks.push(...close(block))
     }
@@ -119,13 +126,17 @@ export async function* parseEvents(
     return { type: block.block.type === 'text' ? 'text-delta' : 'reasoning-delta', index: block.index, text }
   }
   const updateSummary = (output: number, index: number, text: string, done: boolean): StreamChunk[] => {
-    const summary = summaries.get(output) ?? new ReasoningSummary()
-    summaries.set(output, summary)
+    let summary = summaries.get(output)
+    if (!summary) {
+      summary = new ReasoningSummary()
+      summaries.set(output, summary)
+    }
     if (done) summary.complete(index, text)
     else summary.append(index, text)
-    const chunks = flushReasoning(output)
+    const flushed = completedReasoning.size ? flushReasoning(output) : EMPTY_CHUNKS
+    const chunks: StreamChunk[] = flushed === EMPTY_CHUNKS ? [] : flushed as StreamChunk[]
     const [block, start] = open(output, 'reasoning')
-    chunks.push(...start)
+    if (start.length) chunks.push(...start)
     if (block.closed) throw siwcError('ChatGPT 已结束的内容块收到增量。', 'SIWC_INVALID_STREAM')
     // While parts arrive in order and the display is current, a tail delta
     // needs neither a full summary rebuild nor a prefix comparison.
@@ -146,7 +157,7 @@ export async function* parseEvents(
   }
   const finalizeItem = (output: number, item: WireItem, fromCompleted = false): StreamChunk[] => {
     const chunks: StreamChunk[] = []
-    if (!['message', 'function_call', 'reasoning'].includes(String(item.type))) {
+    if (item.type !== 'message' && item.type !== 'function_call' && item.type !== 'reasoning') {
       throw siwcError('ChatGPT 返回了未支持的输出类型。', 'SIWC_UNSUPPORTED_OUTPUT')
     }
     items.set(output, item)
@@ -241,9 +252,14 @@ export async function* parseEvents(
         const kind = type === 'response.function_call_arguments.delta' ? 'tool-call'
           : 'text'
         if (completedReasoning.size) yield* flushReasoning(output)
-        const [block, start] = open(output, kind, part)
-        if (start.length) yield* start
-        yield delta(block, event.delta as string)
+        const existing = byOutput.get(output)?.get(partKey(kind, part))
+        if (existing) {
+          yield delta(existing, event.delta as string)
+        } else {
+          const [block, start] = open(output, kind, part)
+          if (start.length) yield* start
+          yield delta(block, event.delta as string)
+        }
       } else if (classification.category === 'reasoning-summary-done') {
         if (!classification.emitsOutput) continue
         const summaryIndex = typeof event.summary_index === 'number' ? event.summary_index : 0
